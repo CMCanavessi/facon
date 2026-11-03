@@ -1,5 +1,5 @@
 // =============================================================================
-// Last modified: 2026-09-18 22:32
+// Last modified: 2026-10-07 14:05
 // eval.h -- Position evaluation
 //
 // Returns a score in centipawns (100 = one pawn advantage) from the
@@ -174,12 +174,49 @@
 //   - Threat group added to eval_weights[] (THREAT_START, 12 slots): pawn
 //     attacks on minors and majors, minor attacks on majors, rook attacks
 //     on the queen, hanging enemy pieces, and threatening pawn pushes.
+//
+// Facon 1.8 -- Cabo
+//   - evaluate() takes an EvalContext: the state the evaluation keeps from
+//     one call to the next -- the pawn-structure cache, which used to be a
+//     static table inside eval.cpp. The caller owns the context (the
+//     search holds one, the UCI layer another for its debug commands), so
+//     no two threads ever share a cache: every thread that evaluates brings
+//     its own context.
+//   - The pawn cache keeps its two poles as int32 instead of int16. The
+//     entry was already 16 bytes (its 8-byte key aligns it to 8), so the
+//     wider fields cost no memory, and the range question disappears for
+//     any weight set: a static_assert pins the size.
+//   - WEIGHT_GROUPS: one table that describes every group of eval_weights[]
+//     (name, first slot, size, the piece of a piece-square table, a label),
+//     checked at compile time to tile the array exactly. The "eval" rows,
+//     the "trace" labels and the calibration tool's output all read it; the
+//     tool used to carry two hand-written copies of the layout.
+//   - EvalBreakdown, breakdown_evaluate() and score_from_breakdown() replace
+//     evaluate_verbose(). The "eval" command is printed by the UCI layer from
+//     a per-group, per-side record of the same walk evaluate() runs, so its
+//     total can no longer leave out a term, and it reports the endgame scale.
+//   - trace_evaluate() never touches a cache any more, so it is safe to call
+//     from several threads at once without any special build setting.
+//   - Comment corrections: the layout has 946 slots (the THREAT group was
+//     missing from the old map, now replaced by the table); additional_score
+//     holds material and mopup, exact and unblended; king safety is in
+//     eval_weights[] (the "not in the array" list still named its 1.5
+//     constants); stale names of helpers and offsets brought up to date.
+//   - PST_START_OF moved here from eval.cpp, next to a new function,
+//     pst_slot(): the one place that maps a piece on a square to its
+//     piece-square slot. The board needs it too: Board keeps each side's
+//     material and piece-square sums current as pieces move (Board::psq,
+//     board.h), and evaluate() reads those sums instead of visiting every
+//     piece. The sums are right only for the eval_weights[] values they
+//     were added up with; the note at the declaration of eval_weights[]
+//     below says why that always holds.
 // =============================================================================
 
 #pragma once
 
 #include "types.h"
 #include "board.h"
+#include <cstdint>   // uint64_t, int32_t in PawnCacheEntry
 
 // =============================================================================
 // MATERIAL VALUES (in centipawns)
@@ -191,7 +228,7 @@
 //   Pawn   = 100 cp  (reference unit, by definition)
 //   Knight = 320 cp  (slightly less than a bishop in most positions)
 //   Bishop = 330 cp  (slight edge over knight; the bishop pair adds more
-//                     on top via BISHOP_PAIR_BONUS_MG/EG in positional_eval)
+//                     on top via the BISHOP_PAIR weights)
 //   Rook   = 500 cp  (a rook is worth about 5 pawns)
 //   Queen  = 900 cp  (close to two rooks but more flexible)
 //   King   = 0 cp    (cannot be captured in legal play, so material value
@@ -220,93 +257,47 @@ constexpr Score PIECE_VALUE[7] = {
 // =============================================================================
 // TUNABLE EVALUATION WEIGHTS
 // =============================================================================
-// All weights that the planned tuning workflow will adjust live here as a
-// single mutable array `eval_weights[NUM_WEIGHTS]` (defined in eval.cpp).
-// The array is split into named groups; this enum stores the base index of
-// each group. To read a specific weight, callers compute the absolute index
-// as `GROUP_START + offset_within_group`.
+// All weights that the tuning workflow adjusts live in a single mutable array
+// `eval_weights[NUM_WEIGHTS]` (defined in eval.cpp). The array is split into
+// named groups; the constants below store the base index of each group. To
+// read a specific weight, callers compute the absolute index as
+// `GROUP_START + offset_within_group`.
 //
-// Why a flat array instead of named constants. The offline weight-fitting process consumes
-// weights as a single contiguous vector that it can modify in place at each
-// iteration. Mapping every named constant to a slot of one shared array is
-// what makes that loop possible. The cost of this design is that reading a
-// weight is slightly more verbose at the call site ("eval_weights[MOBILITY_START
-// + 2]" instead of "MOBILITY_KNIGHT_MG"); the gain is that the engine and
-// the fitting process agree on exactly one source of truth for every value.
+// Why a flat array instead of named constants. The offline weight-fitting
+// process consumes weights as a single contiguous vector that it can modify
+// in place at each iteration. Mapping every named constant to a slot of one
+// shared array is what makes that loop possible. The cost of this design is
+// that reading a weight is slightly more verbose at the call site
+// ("eval_weights[MOBILITY_START + W_MOBILITY_KNIGHT_MG]" instead of
+// "MOBILITY_KNIGHT_MG"); the gain is that the engine and the fitting process
+// agree on exactly one source of truth for every value.
 //
-// Why offsets rather than one enum entry per individual weight. Per-weight
-// entries (W_PAWN_ISOLATED_MG, W_PAWN_ISOLATED_EG, ...) would balloon to
-// ~820 enum constants and tie us tightly to a flat naming scheme. The
-// fitting process's data structures are naturally grouped (one int16_t coefficient
-// array per feature group), so matching the engine's layout to that
-// grouping keeps the mapping between engine and fitting process trivial.
+// Why offsets rather than one name per individual weight. The scalar groups
+// do name every slot (W_PAWN_ISOLATED_MG, W_KS_COUNT_1_EG, ...), but the six
+// piece-square tables hold 768 slots between them, which are indexed by
+// square instead. The fitting process's data structures are naturally
+// grouped too, so matching the engine's layout to that grouping keeps the
+// mapping between engine and fitting process trivial.
+//
+// Every group stores (MG, EG) pairs: the middlegame weight at an even slot,
+// the endgame weight right after it. All group bases are even, so even
+// absolute indices are MG and odd ones EG; score_from_trace() relies on it.
 //
 // What is NOT in eval_weights:
 //   - PIECE_VALUE[] (material values): stable enough not to need tuning at
-//     this strength level; kept as constexpr above.
+//     this strength level; kept as constexpr above. The fitted material
+//     deltas are folded into the piece-square tables instead.
 //   - MOPUP_*: mopup is out of the tuning scope by design (it is a tactical
 //     guidance term for already-decided endings, not a positional weight).
-//   - KING_ATTACK_WEIGHT[] / SAFETY_SCALE: king safety stays single-valued
-//     (no MG/EG split) due to its quadratic shape, which a linear fitting model
-//     cannot move sensibly. A separate refactor to a tunable lookup table
-//     will replace these in a later dev.
-//   - PHASE_VALUE[] and TOTAL_PHASE: tapering machinery, not weights.
+//   - SCALE_*: the endgame scale factors encode which material signatures
+//     can be converted -- structural knowledge, not weights.
+//   - PHASE_VALUE[] and TOTAL_PHASE (eval.cpp): tapering machinery, not
+//     weights.
 //
-// Layout (934 weights total):
-//
-//   [  0,  16)  PAWN_STRUCT_START      Pawn-structure scalars (4 features
-//                                       * 2 phases = 8 used, 16 reserved for
-//                                       alignment / future expansion).
-//   [ 16,  32)  PASSED_BONUS_START     Passed-pawn bonus by rank (8 ranks
-//                                       * 2 phases). Rank 0 (own back rank)
-//                                       and rank 7 (already promoted) are
-//                                       unreachable for a passed pawn and stay
-//                                       zero; they occupy slots only for
-//                                       simple indexing.
-//   [ 32,  40)  MOBILITY_START         Mobility scalars per piece type
-//                                       (knight, bishop, rook, queen)
-//                                       * 2 phases.
-//   [ 40,  46)  ROOK_BONUSES_START     Rook open file, semi-open file, 7th
-//                                       rank: 3 features * 2 phases.
-//   [ 46,  48)  BISHOP_PAIR_START      Bishop pair bonus * 2 phases.
-//   [ 48,  52)  KNIGHT_OUTPOST_START   Knight outpost reachable and
-//                                       supported tiers * 2 phases.
-//   [ 52, 180)  PST_PAWN_START         Pawn PST: 64 squares * 2 phases,
-//                                       interleaved as [sq*2+0]=MG, [sq*2+1]=EG.
-//   [180, 308)  PST_KNIGHT_START       Same layout, 64 * 2.
-//   [308, 436)  PST_BISHOP_START       Same layout, 64 * 2.
-//   [436, 564)  PST_ROOK_START         Same layout, 64 * 2.
-//   [564, 692)  PST_QUEEN_START        Same layout, 64 * 2.
-//   [692, 820)  PST_KING_START         Same layout, 64 * 2. The king PST is
-//                                       the only one whose MG and EG values
-//                                       differ at the initial state of 1.6.
-//   [820, 836)  KING_SAFETY_START      King-safety terms: 4 per-attacker-type
-//                                       weights + 4 attacker-count buckets,
-//                                       * 2 phases. Linear form (tunable);
-//                                       see the KS_* offsets and king_safety()
-//                                       in eval.cpp.
-//   [836, 868)  TROPISM_START          Piece tropism: 4 piece types * 4
-//                                       Chebyshev-distance buckets {1,2,3,4+}
-//                                       * 2 phases. Linear/bucketed (tunable);
-//                                       see the TROP_* offsets and tropism()
-//                                       in eval.cpp.
-//   [868, 900)  SHELTER_STORM_START    Pawn shelter and storm: 2 file
-//                                       categories (king file / adjacent) *
-//                                       4 distance buckets * 2 phenomena,
-//                                       * 2 phases = 32 slots.
-//                                       Tunable; see the W_SS_* offsets and
-//                                       shelter_storm() in eval.cpp.
-//   [900, 916)  KING_SAFETY_V2_START   Open/semi-open files toward the king
-//                                       (king file vs adjacent) and safe
-//                                       checks per piece type, * 2 phases.
-//                                       Tunable; see the W_KSV2_* offsets and
-//                                       king_safety_v2() in eval.cpp.
-//   [916, 934)  POSITIONAL2_START      Tempo, bishop outpost (2 tiers) and
-//                                       passed-pawn refinement (king proximity
-//                                       own/enemy, blockade minor/major, free
-//                                       path, protected), * 2 phases. Tunable;
-//                                       see the W_POS2_* offsets and
-//                                       positional2() in eval.cpp.
+// The layout -- where each group starts, how many slots it has and what it
+// holds -- is written once, in the WEIGHT_GROUPS table further down, and
+// checked against these constants at compile time. The comments on each
+// group's offsets below explain what its slots mean.
 
 // Group base offsets into eval_weights[]. These were an `enum` until 1.6;
 // they are now plain `constexpr int` constants because they participate in
@@ -328,22 +319,23 @@ constexpr int PST_QUEEN_START      = 564;
 constexpr int PST_KING_START       = 692;
 // King-safety group, appended after the PSTs so every pre-existing offset is
 // unchanged (the 820 weights below KING_SAFETY_START keep their positions;
-// only 16 new slots are added at the end). See the KS_* offsets below and the
-// king_safety() implementation in eval.cpp for what each slot means.
+// only 16 new slots are added at the end). See the W_KS_* offsets below and
+// the king-safety section of the evaluation walk in eval.cpp for what each
+// slot means.
 constexpr int KING_SAFETY_START    = 820;
 // Piece-tropism group, appended after king safety (again, no pre-existing
 // offset moves). 4 piece types * 4 distance buckets * 2 phases = 32 slots.
-// See the TROP_* offsets below and tropism() in eval.cpp.
+// See the W_TROP_* offsets below and the piece sweep of the evaluation walk.
 constexpr int TROPISM_START        = 836;
 // Pawn shelter/storm group, appended after tropism (no pre-existing offset
 // moves). 2 file categories (king file, adjacent file) * 4 distance buckets
 // * 2 phenomena (own-pawn shelter, enemy-pawn storm) * 2 phases = 32 slots.
-// See the SHELTER/STORM offsets below and shelter_storm() in eval.cpp.
+// See the W_SS_* offsets below and the king section of the evaluation walk.
 constexpr int SHELTER_STORM_START  = 868;
 // King-safety v2 group, appended after shelter/storm. Two new families folded
 // into king safety: open/semi-open files toward the king (4 weights) and safe
 // checks by piece type (4 weights). 8 logical terms * 2 phases = 16 slots.
-// See the KSV2 offsets below and king_safety_v2() in eval.cpp.
+// See the W_KSV2_* offsets below and the king section of the evaluation walk.
 constexpr int KING_SAFETY_V2_START = 900;
 // Positional batch (1.6), appended at the end to avoid renumbering earlier
 // offsets. Features are added one at a time (or in small thematic groups),
@@ -355,8 +347,8 @@ constexpr int POSITIONAL2_START    = 916;
 // Six threat families, each tapered: pawn attacks on a minor and on a major,
 // minor attacks on a major, rook attacks on the queen, enemy pieces attacked
 // and undefended, and safe pawn pushes that would create a threat.
-// 6 terms * 2 phases = 12 slots. See the W_THREAT_* offsets below and
-// threat_counts_from_maps() in eval.cpp.
+// 6 terms * 2 phases = 12 slots. See the W_THREAT_* offsets below and the
+// threat section of the evaluation walk in eval.cpp.
 constexpr int THREAT_START         = 934;
 constexpr int NUM_WEIGHTS          = 946;
 
@@ -522,9 +514,9 @@ constexpr int W_TROP_QUEEN_D4_EG  = 31;
 //
 // All tapered. Both kings are scored; evaluate() adds White's contribution
 // and subtracts Black's, folding the raw MG/EG into the single end blend, so
-// evaluate() and score_from_trace() stay bit-identical. The geometry helper
-// shelter_storm_counts() in eval.cpp is the single source of truth shared by
-// shelter_storm() and trace_evaluate().
+// evaluate() and score_from_trace() stay bit-identical. The king section of
+// the evaluation walk in eval.cpp computes the term once, for evaluate(), the
+// trace and the breakdown alike.
 //
 // Layout: SHELTER first (king-file buckets, then adjacent-file buckets), then
 // STORM (same order).
@@ -577,15 +569,15 @@ constexpr int W_SS_STORM_AFILE_D4_EG   = 31;
 //   SAFE CHECKS: squares from which an enemy piece could deliver check WITHOUT
 //     being captured -- i.e. a checking square the enemy actually attacks that
 //     is NOT defended by the king's side. The defender's full attack map
-//     (board.attacked_by) decides "safe". One weight per checking piece type
-//     (knight, bishop, rook, queen); a queen safe-check is the most dangerous.
-//     4 logical terms.
+//     (built once by the piece sweep of the evaluation walk) decides "safe".
+//     One weight per checking piece type (knight, bishop, rook, queen); a
+//     queen safe-check is the most dangerous. 4 logical terms.
 //
 // 8 logical terms total, each a (MG, EG) pair = 16 slots. Weights are penalties
 // (expected negative for the defender); evaluate() adds White's contribution
 // and subtracts Black's, folding the raw MG/EG into the single end blend so
-// evaluate() and score_from_trace() stay bit-identical. king_safety_v2() in
-// eval.cpp is the single source of truth shared with trace_evaluate().
+// evaluate() and score_from_trace() stay bit-identical. The king section of the
+// evaluation walk in eval.cpp computes both families once for every consumer.
 constexpr int W_KSV2_OPENFILE_KING_MG  = 0;   // fully-open file on the king's file
 constexpr int W_KSV2_OPENFILE_KING_EG  = 1;
 constexpr int W_KSV2_OPENFILE_ADJ_MG   = 2;   // fully-open file on an adjacent file
@@ -662,6 +654,105 @@ constexpr int W_THREAT_HANGING_EG        =  9;
 constexpr int W_THREAT_PAWN_PUSH_MG      = 10;
 constexpr int W_THREAT_PAWN_PUSH_EG      = 11;
 
+// =============================================================================
+// WEIGHT GROUPS -- the layout of eval_weights[], written once
+// =============================================================================
+// One row per group, in array order. Everything that has to know where a
+// group lives or what to call it reads this table instead of keeping its own
+// copy:
+//   - the "eval" command prints one row per group (uci.cpp);
+//   - the "trace" command labels each coefficient with its group (uci.cpp);
+//   - the calibration tool prints its parameters group by group, folds the
+//     fitted material into the groups that are piece-square tables, and
+//     emits the paste-ready eval_weights[] initialiser with one banner per
+//     group -- the banners in eval.cpp are exactly what it emits.
+// A copy that lives elsewhere goes stale the day a group is added; that is
+// how the calibration tool once printed the threat weights under the
+// positional2 label.
+struct WeightGroup {
+    const char* name;       // identifier, also used in banners, rows and labels
+    int         start;      // first slot in eval_weights[] (an MG slot, so even)
+    int         size;       // number of slots: (MG, EG) pairs, so even
+    PieceType   pst_piece;  // piece of a piece-square table; NO_PIECE_TYPE otherwise
+    const char* label;      // what the group holds, in one line
+};
+
+inline constexpr WeightGroup WEIGHT_GROUPS[] = {
+    { "PAWN_STRUCT",    PAWN_STRUCT_START,     16, NO_PIECE_TYPE,
+      "isolated, doubled, backward, connected; slots 8..15 reserved" },
+    { "PASSED_BONUS",   PASSED_BONUS_START,    16, NO_PIECE_TYPE,
+      "passed pawn by relative rank; ranks 0 and 7 unreachable, kept at 0" },
+    { "MOBILITY",       MOBILITY_START,         8, NO_PIECE_TYPE,
+      "safe squares per knight, bishop, rook, queen" },
+    { "ROOK_BONUSES",   ROOK_BONUSES_START,     6, NO_PIECE_TYPE,
+      "rook on an open file, a semi-open file, the seventh rank" },
+    { "BISHOP_PAIR",    BISHOP_PAIR_START,      2, NO_PIECE_TYPE,
+      "both bishops on the board" },
+    { "KNIGHT_OUTPOST", KNIGHT_OUTPOST_START,   4, NO_PIECE_TYPE,
+      "knight outpost, reachable and pawn-supported tiers" },
+    { "PST_PAWN",       PST_PAWN_START,       128, PAWN,
+      "pawn square table, material folded in" },
+    { "PST_KNIGHT",     PST_KNIGHT_START,     128, KNIGHT,
+      "knight square table, material folded in" },
+    { "PST_BISHOP",     PST_BISHOP_START,     128, BISHOP,
+      "bishop square table, material folded in" },
+    { "PST_ROOK",       PST_ROOK_START,       128, ROOK,
+      "rook square table, material folded in" },
+    { "PST_QUEEN",      PST_QUEEN_START,      128, QUEEN,
+      "queen square table, material folded in" },
+    { "PST_KING",       PST_KING_START,       128, KING,
+      "king square table, no material fold (king value 0)" },
+    { "KING_SAFETY",    KING_SAFETY_START,     16, NO_PIECE_TYPE,
+      "king-zone attackers by type; attacker-count buckets 1, 2, 3, 4+" },
+    { "TROPISM",        TROPISM_START,         32, NO_PIECE_TYPE,
+      "N, B, R, Q distance to the enemy king; buckets 1, 2, 3, 4+" },
+    { "SHELTER_STORM",  SHELTER_STORM_START,   32, NO_PIECE_TYPE,
+      "own-pawn shelter and enemy-pawn storm by file and distance" },
+    { "KING_SAFETY_V2", KING_SAFETY_V2_START,  16, NO_PIECE_TYPE,
+      "open and semi-open files at the king; safe checks by type" },
+    { "POSITIONAL2",    POSITIONAL2_START,     18, NO_PIECE_TYPE,
+      "tempo; bishop outpost; passer king distance, blockade, path, guard" },
+    { "THREAT",         THREAT_START,          12, NO_PIECE_TYPE,
+      "pawn on minor/major, minor on major, rook on queen, hanging, push" },
+};
+
+// Number of rows in WEIGHT_GROUPS (the division counts array elements).
+inline constexpr int NUM_WEIGHT_GROUPS =
+    int(sizeof(WEIGHT_GROUPS) / sizeof(WEIGHT_GROUPS[0]));
+
+// True when the groups tile eval_weights[] exactly: the first starts at slot
+// 0, each starts where the previous one ends, every size is a positive even
+// number (whole MG/EG pairs), and the last ends at NUM_WEIGHTS. A group
+// appended without its row, a size typed wrong, or a NUM_WEIGHTS left behind
+// all fail here.
+constexpr bool weight_groups_tile_the_array() {
+    int next = 0;
+    for (int g = 0; g < NUM_WEIGHT_GROUPS; g++) {
+        const WeightGroup& w = WEIGHT_GROUPS[g];
+        if (w.start != next || w.size <= 0 || w.size % 2 != 0) return false;
+        next += w.size;
+    }
+    return next == NUM_WEIGHTS;
+}
+
+// Compile-time checks: evaluated by the compiler, they generate no code and
+// can never fire in a running engine -- a layout that breaks them simply
+// does not build.
+static_assert(weight_groups_tile_the_array(),
+              "WEIGHT_GROUPS must tile eval_weights[] exactly, in array order");
+static_assert(NUM_WEIGHTS % 2 == 0,
+              "eval_weights[] holds (MG, EG) pairs");
+
+// Index into WEIGHT_GROUPS of the group that owns `slot` (any slot of the
+// group, MG or EG), or -1 for a slot outside eval_weights[]. A linear scan
+// of a handful of rows: meant for the debug commands, not the search.
+constexpr int weight_group_of(int slot) {
+    if (slot < 0) return -1;
+    for (int g = 0; g < NUM_WEIGHT_GROUPS; g++)
+        if (slot < WEIGHT_GROUPS[g].start + WEIGHT_GROUPS[g].size) return g;
+    return -1;
+}
+
 // Endgame scale factors (1.7). The final evaluation is multiplied by
 // scale / SCALE_NORMAL when the material signature says the position is
 // drawish. These are NOT tuned weights: they are structural knowledge
@@ -683,13 +774,74 @@ constexpr int SCALE_DRAWN   = 4;    // the strong side cannot force mate
 
 // Passed-pawn bonus is read as eval_weights[PASSED_BONUS_START + rank*2 + 0]
 // for the MG value and eval_weights[PASSED_BONUS_START + rank*2 + 1] for EG.
-// Ranks are White-relative (0..7); pawn_structure() mirrors Black's rank.
+// Ranks are relative to the pawn's owner (0..7): the pawn-structure section
+// of the evaluation walk mirrors Black's rank (7 - rank) before indexing.
 
-// PSTs are read as eval_weights[PST_<PIECE>_START + sq*2 + 0] for MG, +1 for EG.
-// `sq` is the square index from the piece-owner's perspective (Black is
-// mirrored vertically inside pst_mg_value / pst_eg_value before indexing).
+// =============================================================================
+// PIECE-SQUARE TABLE SLOTS
+// =============================================================================
+// Each piece-square table is a block of 64 squares * (MG, EG) in
+// eval_weights[], interleaved: square `idx` of a table that starts at slot
+// `start` has its MG weight at start + idx * 2 and its EG weight right after.
+// PST_START_OF[pt] is `start` for each piece type, indexed by PieceType.
+//
+// The mirror for Black. All tables are written from White's perspective. To
+// look up a Black piece we mirror its square vertically so it indexes the
+// same conceptual position on the table:
+//
+//   black_idx = sq ^ 56
+//
+// XOR with 56 = 0b00111000 flips the three rank bits of the square index.
+// Example: a black rook on a8 (sq=56). 56 ^ 56 = 0, so it reads the a1 entry
+// of the rook table, the same entry a white rook on a1 reads. Both rooks are
+// on their starting square; the table value is the same. Likewise b8 ^ 56 =
+// b1, h5 ^ 56 = h4, etc.
+//
+// Two places look these slots up, both through pst_slot() below: the piece
+// helpers in board.cpp, which keep each side's running sums (Board::psq), and
+// the evaluation walk in eval.cpp, which records each piece's term for the
+// trace and the "eval" breakdown. One function, so the board's running sums
+// and the walk's count from scratch always read the same entries.
+inline constexpr int PST_START_OF[7] = {
+    0,                    // NO_PIECE_TYPE: no table, never read
+    PST_PAWN_START,       // PAWN
+    PST_KNIGHT_START,     // KNIGHT
+    PST_BISHOP_START,     // BISHOP
+    PST_ROOK_START,       // ROOK
+    PST_QUEEN_START,      // QUEEN
+    PST_KING_START        // KING
+};
 
-// The array itself is defined and initialised in eval.cpp.
+// True when PST_START_OF agrees with the WEIGHT_GROUPS rows that are
+// piece-square tables: same first slot, and 64 squares * 2 phases = 128
+// slots. Checked at compile time below, so the two can never disagree.
+constexpr bool pst_slots_match_weight_groups() {
+    for (int g = 0; g < NUM_WEIGHT_GROUPS; g++) {
+        const WeightGroup& w = WEIGHT_GROUPS[g];
+        if (w.pst_piece == NO_PIECE_TYPE) continue;
+        if (PST_START_OF[w.pst_piece] != w.start || w.size != 64 * 2) return false;
+    }
+    return true;
+}
+static_assert(pst_slots_match_weight_groups(),
+              "PST_START_OF must match the piece-square rows of WEIGHT_GROUPS");
+
+// MG slot in eval_weights[] of a piece of color `c` and type `pt` standing on
+// square `s`; its EG weight is the slot right after. A Black piece reads the
+// mirrored square (see above). The board calls this for every piece it
+// places, lifts or moves, so it is kept to a few integer operations: the
+// mirror, one table read, one multiply-add.
+inline int pst_slot(Color c, PieceType pt, Square s) {
+    const int idx = (c == WHITE) ? int(s) : (int(s) ^ 56);
+    return PST_START_OF[pt] + idx * 2;
+}
+
+// The array itself is defined and initialised in eval.cpp. Nothing writes it
+// while the engine runs -- no UCI option or command changes a weight, and the
+// calibration tool fits its own copy of the parameters -- and two things rely
+// on that: the pawn cache in eval.cpp, whose entries are never cleared, and
+// the material and piece-square sums every Board keeps (Board::psq), which
+// are right only for the values they were added up with.
 extern int eval_weights[NUM_WEIGHTS];
 
 // =============================================================================
@@ -703,10 +855,10 @@ extern int eval_weights[NUM_WEIGHTS];
 // Minimum material advantage (in centipawns) required to activate mopup.
 // Set at 300 cp: just under the value of a minor piece. Below this we
 // consider the position too close to a possible draw to start chasing the
-// enemy king. The exact value is conservative; we also have an explicit
-// insufficient-material guard inside mopup_eval() for the specific drawn
-// material combinations that exceed this threshold (KB vs K, KN vs K,
-// KNN vs K, KBB-same-color vs K).
+// enemy king. The exact value is conservative; there is also an explicit
+// insufficient-material guard (cannot_force_mate() in eval.cpp) for the
+// specific drawn material combinations that exceed this threshold (KB vs K,
+// KN vs K, KNN vs K, KBB-same-color vs K).
 constexpr Score MOPUP_THRESHOLD = 300;
 
 // Reward per unit of center distance of the losing king (0=center, 6=corner).
@@ -724,23 +876,63 @@ constexpr int MOPUP_CORNER_WEIGHT = 10;
 constexpr int MOPUP_PROXIMITY_WEIGHT = 5;
 
 // =============================================================================
+// EVALUATION CONTEXT
+// =============================================================================
+// The state the evaluation keeps from one call to the next: the
+// pawn-structure cache. It lives here, on the evaluation side, because the
+// calibration tool links eval.cpp without the search.
+//
+// Ownership: one context per thread that calls evaluate(). The search owns
+// one (search.h) and the UCI layer another, for the fidelity checks of its
+// debug commands (uci.h), so the cache is never shared between threads and
+// needs no locking. A context is large (256 KB): keep it in static or heap
+// storage, never as a local variable on a thread's stack.
+//
+// The contents are written and read only by eval.cpp; callers just hold the
+// object and pass it to evaluate().
+
+// One entry of the pawn-structure cache. The cached values are the raw
+// White-minus-Black middlegame and endgame poles of the pawn-structure terms
+// (see the pawn-structure section of eval.cpp), which depend on pawn
+// placement alone -- exactly what Board::pawn_hash keys.
+//
+// Size: the 8-byte key aligns the entry to 8 bytes, so it occupies 16 bytes
+// whether the poles are int16 or int32. They are int32: the wider fields cost
+// nothing and hold the same int the computation produces, whatever the
+// weights, so a cached value can never differ from a computed one.
+struct PawnCacheEntry {
+    uint64_t key;  // pawn_hash of the cached structure; 0 = empty slot
+    int32_t  mg;   // raw middlegame pole
+    int32_t  eg;   // raw endgame pole
+};
+static_assert(sizeof(PawnCacheEntry) == 16,
+              "PawnCacheEntry is expected to occupy exactly 16 bytes");
+
+struct EvalContext {
+    // 2^14 entries * 16 bytes = 256 KB. A power of two, so the index of a
+    // structure is its key masked with PAWN_CACHE_SIZE - 1.
+    static constexpr int PAWN_CACHE_BITS = 14;
+    static constexpr int PAWN_CACHE_SIZE = 1 << PAWN_CACHE_BITS;
+
+    // Starts zeroed: key 0 marks an empty slot. That is also the genuine key
+    // of a pawnless position, whose pawn terms are exactly (0, 0) -- the
+    // value an empty slot holds -- so the collision is exact, not lucky.
+    PawnCacheEntry pawn_cache[PAWN_CACHE_SIZE] = {};
+};
+
+// =============================================================================
 // EVALUATION FUNCTION
 // =============================================================================
 
 // Evaluate the position and return a score in centipawns from the perspective
 // of board.side_to_move. Positive = good for the side to move, negative = bad
 // for the side to move. The score combines material, piece-square tables,
-// king safety, pawn structure, positional factors, and (in pawnless winning
-// endings) the mopup term. Called from search at every leaf and at internal
-// nodes that need static evaluation; runs in the hot path.
-Score evaluate(const Board& board);
-
-// Print a per-component breakdown of evaluate() to stdout. Reproduces the
-// exact logic of evaluate() but accumulates each term separately, so the
-// caller can see which factors contribute to the final score. Used by the
-// UCI "eval" debug command. Not in the search hot path -- runs once per
-// command invocation.
-void evaluate_verbose(const Board& board);
+// king safety, pawn structure, positional factors, threats, and (in pawnless
+// winning endings) the mopup term, scaled down for drawish material. Called
+// from search at every leaf and at internal nodes that need static
+// evaluation; runs in the hot path. `ctx` is the calling thread's evaluation
+// context (see EvalContext above).
+Score evaluate(const Board& board, EvalContext& ctx);
 
 // =============================================================================
 // EVAL TRACE
@@ -754,42 +946,43 @@ void evaluate_verbose(const Board& board);
 //           + additional_terms
 //
 // where each entry of `eval_weights[]` is one slot of a phase pair (MG at
-// even indices within each group, EG at odd indices), and `coef_i` is the
-// signed count of how many times that slot was added (white contributions
-// counted as positive, black contributions as negative). The
-// `additional_terms` cover king safety and mopup, which lie outside the
-// tunable array by design.
+// even indices, EG at odd indices), and `coef_i` is the signed count of how
+// many times that slot was added (white contributions counted as positive,
+// black contributions as negative). The `additional_terms` cover material
+// and mopup, which lie outside the tunable array by design.
 //
 // trace_evaluate() fills out the per-slot count vector `coefficients[]`,
-// the phase_mg the blend used, and the `additional_score` scalar. With
-// these and a copy of `eval_weights[]`, any external consumer can
-// reconstruct the score evaluate() produced, and -- more importantly --
-// can recompute the score under a hypothetical alternate weight set
-// without re-running the full evaluate() machinery:
+// the phase_mg the blend used, the `additional_score` scalar and the
+// endgame scale factor. With these and a copy of `eval_weights[]`, any
+// external consumer can reconstruct the score evaluate() produced, and --
+// more importantly -- can recompute the score under a hypothetical
+// alternate weight set without re-running the full evaluate() machinery:
 //
 //     mg_total  = sum over MG slots of  coefficients[i] * alt_weights[i]
 //     eg_total  = sum over EG slots of  coefficients[i] * alt_weights[i]
 //     blended   = (mg_total * phase_mg + eg_total * (256 - phase_mg)) / 256
-//     score     = blended + additional_score
+//     score     = (blended + additional_score) * endgame_scale / SCALE_NORMAL
 //
-// (negate for Black to match evaluate()'s side-to-move convention.)
+// (the scaling only when endgame_scale != SCALE_NORMAL; negate for Black to
+// match evaluate()'s side-to-move convention.)
 //
 // This is what an iterative optimiser needs to do at every step.
 //
 // Contract (bit-exact). For every legal position:
 //
-//     evaluate(board) ==
+//     evaluate(board, ctx) ==
 //         score_from_trace(trace, eval_weights, board.side_to_move)
 //
-// where `trace` is filled by trace_evaluate(board, trace). The contract
-// is checked at runtime by the UCI "trace" command on the current
-// position; any divergence indicates a bug that has to be fixed before
-// the trace can be trusted.
+// where `trace` is filled by trace_evaluate(board, trace). trace_evaluate()
+// runs the same walk evaluate() runs, so the two cannot disagree about what
+// a term is; the UCI "trace" command still checks the contract at runtime on
+// the current position, which exercises the pawn cache (evaluate() uses it,
+// the trace does not) and this reconstruction formula.
 //
 // Layout of `coefficients`. Indices match `eval_weights[]` slot for slot,
 // so coefficients[i] is the count for weights[i]. The MG / EG roles of
-// adjacent slots are part of the array layout (documented above with the
-// WeightGroup enum) and are the same for both arrays.
+// adjacent slots are part of the array layout (see the WEIGHT_GROUPS table
+// above) and are the same for both arrays.
 
 struct EvalTrace {
     // One slot per entry in eval_weights[]. For each weight, this stores
@@ -803,11 +996,11 @@ struct EvalTrace {
     // game_phase() internally.
     int phase_mg;
 
-    // Score contribution from features that are NOT in eval_weights[]
-    // (king safety, mopup). Already blended where applicable. From White's
-    // perspective: positive if it helps White. The final sign-flip for
-    // side to move is the caller's responsibility, just as it is in
-    // evaluate().
+    // Score contribution from the terms that are NOT in eval_weights[]:
+    // material and mopup. Exact integers, outside the blend -- nothing in it
+    // is blended. From White's perspective: positive if it helps White. The
+    // final sign-flip for side to move is the caller's responsibility, just
+    // as it is in evaluate().
     Score additional_score;
 
     // Endgame scale factor in effect for this position (SCALE_NORMAL when
@@ -820,17 +1013,18 @@ struct EvalTrace {
 };
 
 // Fill `trace` with the coefficient vector and additional-score contribution
-// for `board`. The function is a parallel implementation of evaluate(): it
-// walks the same code paths but, instead of multiplying counts by weights,
-// records the raw counts. Not in the search hot path; called only from the
-// UCI "trace" command and from external tooling that links against Facon.
+// for `board`. Runs the same walk as evaluate(), with a recorder that counts
+// how many times each weight is added instead of only adding it. Never
+// touches a cache, so several threads may call it at once (the calibration
+// tool does). Not in the search hot path; called from the UCI "trace" command
+// and from external tooling that links against Facon.
 void trace_evaluate(const Board& board, EvalTrace& trace);
 
-// Compute the score implied by a (coefficients, phase, additional) trace
-// under a given weight set. Returns the same value evaluate() would return
-// for the position the trace came from, when called with `weights` equal to
-// `eval_weights`. Provided as a building block so tooling that loads its
-// own alternate weight set can reuse the engine's blending logic exactly.
+// Compute the score implied by a (coefficients, phase, additional, scale)
+// trace under a given weight set. Returns the same value evaluate() would
+// return for the position the trace came from, when called with `weights`
+// equal to `eval_weights`. Provided as a building block so tooling that loads
+// its own alternate weight set can reuse the engine's blending logic exactly.
 //
 // Convention: result is from `side_to_move`'s perspective, just like
 // evaluate(). The trace itself does not know the side to move; the caller
@@ -838,3 +1032,53 @@ void trace_evaluate(const Board& board, EvalTrace& trace);
 Score score_from_trace(const EvalTrace& trace,
                        const int*       weights,
                        Color            side_to_move);
+
+// =============================================================================
+// EVAL BREAKDOWN (the "eval" debug command)
+// =============================================================================
+// A per-group, per-side record of one evaluation, filled by the same walk
+// evaluate() runs. The UCI "eval" command prints it (uci.cpp) and compares
+// score_from_breakdown() with evaluate() -- the breakdown has no arithmetic
+// of its own that could leave a term out.
+
+// Why the mopup term did, or did not, enter the score. Decided by the walk,
+// which is where the decision is taken, and recorded for the printout.
+enum class MopupStatus {
+    APPLIED,            // the bonus is part of the score
+    PAWNS_ON_BOARD,     // mopup only plays in pawnless endings
+    BELOW_THRESHOLD,    // |score so far| is below MOPUP_THRESHOLD
+    CANNOT_FORCE_MATE   // the stronger side's material cannot force mate
+};
+
+struct EvalBreakdown {
+    // The phase blend weight of the position (0..256, as in EvalTrace).
+    int phase_mg;
+
+    // Raw middlegame and endgame poles of every weight group, per side:
+    // [group][WHITE] and [group][BLACK], indexed like WEIGHT_GROUPS. Each
+    // side's values are from that side's own point of view (positive = good
+    // for that side); White's contribution to the score is
+    // mg[g][WHITE] - mg[g][BLACK] (and likewise for eg), blended once.
+    int mg[NUM_WEIGHT_GROUPS][2];
+    int eg[NUM_WEIGHT_GROUPS][2];
+
+    // PIECE_VALUE sum of each side's pieces, [WHITE] and [BLACK].
+    Score material[2];
+
+    // The mopup bonus from White's perspective (0 unless APPLIED), and why.
+    Score       mopup;
+    MopupStatus mopup_status;
+
+    // Endgame scale factor in effect (SCALE_NORMAL when none applies).
+    int endgame_scale;
+};
+
+// Fill `out` with the breakdown of `board`. Like trace_evaluate(), it never
+// touches a cache. Not in the search hot path.
+void breakdown_evaluate(const Board& board, EvalBreakdown& out);
+
+// The score a breakdown adds up to, from `side_to_move`'s perspective:
+// the summed group poles blended once, plus material and mopup, scaled, then
+// signed for the side to move -- the expression evaluate() applies, so the
+// "eval" command can check its own total against evaluate().
+Score score_from_breakdown(const EvalBreakdown& breakdown, Color side_to_move);

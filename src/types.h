@@ -1,5 +1,5 @@
 // =============================================================================
-// Last modified: 2026-07-07 09:02
+// Last modified: 2026-10-25 01:15
 // types.h -- Core type definitions for the Facon chess engine
 //
 // This file defines all the fundamental types used throughout the engine:
@@ -32,6 +32,19 @@
 //     so no score-space change is required. Selective depth at long time
 //     controls can exceed 128; 256 removes the truncation while keeping
 //     table indexing a power of two.
+//
+// Facon 1.8 -- Cabo
+//   - make_promotion() asserts that the promotion piece is KNIGHT..QUEEN.
+//     Outside that range the encoding shifts a negative value (undefined
+//     behavior); only a programming error can get there.
+//   - SCORE_MATE_MIN: the lowest absolute score of a mate, which
+//     is_mate_score() tests and below which the search keeps every
+//     evaluation.
+//   - The tablebase band, just below the mates: SCORE_TB_WIN, the score of
+//     a position a tablebase proves won, less its distance from the root
+//     in plies, down to SCORE_TB_WIN_MIN -- the mates' 512-ply window.
+//     is_tb_score() tests the band, is_decisive_score() the band and the
+//     mates together. The search keeps every evaluation below the band.
 // =============================================================================
 
 #pragma once
@@ -39,7 +52,7 @@
 #include <cstdint>   // uint8_t, uint16_t, uint32_t, uint64_t
 #include <string>    // std::string
 #include <cassert>   // assert()
-#include <cmath>     // std::abs() in is_mate_score()
+#include <cmath>     // std::abs() in is_mate_score() and the tablebase tests
 
 // =============================================================================
 // BASIC TYPES
@@ -174,6 +187,10 @@ inline Move make_move(Square from, Square to, MoveType type = NORMAL) {
 // promo must be one of KNIGHT, BISHOP, ROOK, QUEEN.
 // Stored as (promo - KNIGHT) in bits 14..15: KNIGHT=0, BISHOP=1, ROOK=2, QUEEN=3
 inline Move make_promotion(Square from, Square to, PieceType promo) {
+    // Below KNIGHT, (promo - KNIGHT) is negative and the shift is undefined;
+    // above QUEEN it spills out of bits 14..15. Callers only ever pass
+    // KNIGHT..QUEEN, so this guards programming errors in Debug builds.
+    assert(promo >= KNIGHT && promo <= QUEEN);
     return Move(from | (to << 6) | PROMOTION | ((promo - KNIGHT) << 14));
 }
 
@@ -222,9 +239,37 @@ constexpr Score SCORE_NONE     = 32001;   // Uninitialized / invalid score
 constexpr Score SCORE_MATE     = 29000;   // Base mate score (adjusted by ply)
 constexpr Score SCORE_DRAW     = 0;       // Draw score
 
+// The lowest absolute score of a mate. A mate score is SCORE_MATE less the
+// distance to the mate in plies, and the bookkeeping allows any distance
+// under 512 plies. A score this far from zero or farther is a forced mate,
+// for one side or the other; the search keeps every evaluation strictly
+// below it, so no evaluation reads as a mate.
+constexpr Score SCORE_MATE_MIN = SCORE_MATE - 512;
+
 // Returns true if the score represents a forced mate (in either direction)
 inline bool is_mate_score(Score s) {
-    return std::abs(s) >= SCORE_MATE - 512;
+    return std::abs(s) >= SCORE_MATE_MIN;
+}
+
+// The tablebase band, between the evaluations and the mates. A position a
+// tablebase proves won scores SCORE_TB_WIN less its distance from the root
+// in plies, so that a nearer win scores higher, as a nearer mate does; a
+// lost one scores the negative. The band's window is the mates' own, 512
+// plies, and the search keeps every evaluation strictly below it
+// (EVAL_LIMIT, search.h), so no evaluation reads as a tablebase result.
+constexpr Score SCORE_TB_WIN     = SCORE_MATE_MIN - 1;
+constexpr Score SCORE_TB_WIN_MIN = SCORE_TB_WIN - 512;
+
+// Returns true if the score is a tablebase win or loss (not a mate)
+inline bool is_tb_score(Score s) {
+    return std::abs(s) >= SCORE_TB_WIN_MIN && std::abs(s) < SCORE_MATE_MIN;
+}
+
+// Returns true if the score is decisive: a mate or a tablebase result, for
+// one side or the other. The search treats the two alike wherever a score
+// is a proof rather than an estimate.
+inline bool is_decisive_score(Score s) {
+    return std::abs(s) >= SCORE_TB_WIN_MIN;
 }
 
 // =============================================================================
@@ -238,8 +283,8 @@ constexpr int MAX_MOVES = 256;   // Safe upper bound on moves in any position
 // qsearch()); the cap bounds recursion depth (thread stack) and the per-ply
 // arrays. 256 covers selective depths beyond anything reachable at
 // realistic time controls, keeps 2D table indexing a power of two, and fits
-// comfortably inside the 512-ply mate-score window used by is_mate_score()
-// and score_to_tt()/score_from_tt().
+// comfortably inside the 512-ply windows of the mate and tablebase scores
+// (is_mate_score(), is_tb_score(), score_to_tt()/score_from_tt()).
 constexpr int MAX_PLY   = 256;
 
 // =============================================================================

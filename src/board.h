@@ -1,5 +1,5 @@
 // =============================================================================
-// Last modified: 2026-09-15 12:57
+// Last modified: 2026-10-28 17:15
 // board.h -- Chess board state representation
 //
 // The Board struct holds the complete state of a chess position and provides
@@ -32,6 +32,39 @@
 //   - Board and StateInfo gained pawn_hash, a Zobrist key over pawn
 //     placement only, maintained by the same helpers that maintain hash.
 //     It keys the pawn-evaluation cache in eval.cpp.
+//
+// Facon 1.8 -- Cabo
+//   - set_fen() validates its input and is atomic: it returns false and
+//     leaves the board untouched when the FEN is malformed or describes a
+//     position the engine cannot search safely, and can report the reason
+//     as a short string for the UCI layer.
+//   - Board keeps psq[2], each side's material and piece-square sums: the
+//     material value of every piece of that side plus the middlegame and
+//     endgame weights of its square in its piece-square table. The same
+//     three helpers that maintain hash and pawn_hash maintain them, so they
+//     are always current, and evaluate() reads the two sums instead of
+//     visiting every piece.
+//   - ep_square is set only when the side to move can capture en passant
+//     legally, by make_move() and set_fen() alike. Previously every double
+//     push set it, so a position could hash two ways -- with and without a
+//     square no pawn could use -- and repetitions through such a push went
+//     undetected.
+//   - Board and StateInfo gained plies_from_null: the plies played since
+//     the last null move, or since set_fen(). is_repetition() looks no
+//     further back than the position the null move created, because a
+//     cycle through the pass is not a repetition a real game can produce.
+//     StateInfo grew from 24 to 32 bytes, and Board from about 24 KB to
+//     about 33 KB.
+//   - Board gained three Zobrist keys over classes of pieces: minor_hash
+//     (the knights, the bishops and the kings), major_hash (the rooks, the
+//     queens and the kings) and nonpawn_hash[2] (every piece of a color but
+//     its pawns). They index the search's correction history (search.h), as
+//     pawn_hash does. The same three helpers maintain them, and like psq
+//     they are not saved in StateInfo: unmake_move() runs the helpers in
+//     reverse, and an XOR undone is exact.
+//   - has_repeated(): whether a position has occurred twice since the last
+//     capture or pawn move, within the window is_repetition() looks over,
+//     for the tablebases' ranking of the root (syzygy.h).
 // =============================================================================
 
 #pragma once
@@ -51,8 +84,8 @@ struct StateInfo {
     // Captured piece (NO_PIECE if not a capture)
     Piece    captured_piece;
 
-    // En passant target square: if the last move was a double pawn push,
-    // this is the square the pawn "passed through" (where it could be captured)
+    // En passant square BEFORE this move (see Board::ep_square; NO_SQUARE
+    // when there was none)
     Square   ep_square;
 
     // Castling rights BEFORE this move was made (4-bit mask)
@@ -61,6 +94,12 @@ struct StateInfo {
     // Half-move clock: counts half-moves since last capture or pawn move.
     // Used for the 50-move draw rule.
     int      half_move_clock;
+
+    // Plies since the last null move BEFORE this move (see
+    // Board::plies_from_null). Saved and restored like half_move_clock. As
+    // an int it fills bytes 8 to 11 and moves hash to the next 8-byte
+    // boundary: the entry is 32 bytes, 8 more than without it.
+    int      plies_from_null;
 
     // Zobrist hash of the position BEFORE this move (for TT and repetition)
     uint64_t hash;
@@ -90,6 +129,26 @@ static_assert(HISTORY_COMPACT_KEEP > MAX_PLY + 100,
               " repetition scan");
 
 // =============================================================================
+// MATERIAL AND PIECE-SQUARE SUMS
+// =============================================================================
+// One side's share of the two evaluation terms that depend only on which
+// piece stands on which square: material and the piece-square tables. Each
+// piece of the side contributes its PIECE_VALUE and the middlegame and
+// endgame weights of its square in its own table (pst_slot() in eval.h).
+// A move changes these sums only by the entries of the one or two pieces it
+// touches, so the board keeps them current as pieces move and the
+// evaluation reads the totals instead of visiting every piece.
+//
+// Plain integer sums: adding a piece's entries and subtracting them again
+// gives back the previous value exactly, which is what lets the unmake
+// path restore them by running the piece helpers in reverse.
+struct PsqAccumulator {
+    int   mg;        // sum of the pieces' middlegame piece-square weights
+    int   eg;        // sum of the pieces' endgame piece-square weights
+    Score material;  // sum of the pieces' PIECE_VALUE (the king counts 0)
+};
+
+// =============================================================================
 // BOARD
 // =============================================================================
 
@@ -115,11 +174,22 @@ struct Board {
     // Current castling rights (4-bit mask, see CastlingRights in types.h)
     uint8_t  castling_rights;
 
-    // En passant square (NO_SQUARE if not available)
+    // En passant square: the square a pawn skipped with a double push on the
+    // last move, set only when the side to move can capture there legally
+    // (see can_capture_en_passant() in board.cpp); NO_SQUARE otherwise. Its
+    // file is in the hash exactly while it is set.
     Square   ep_square;
 
     // Half-move clock (for 50-move rule)
     int      half_move_clock;
+
+    // Plies played since the last null move, or since set_fen() when no
+    // null move has been made. A null move passes the turn, which the rules
+    // do not allow, so a position after it that matches one from before it
+    // is not a repetition a real game can reach: is_repetition() looks back
+    // at most this many plies. make_move() adds one, make_null_move() sets
+    // zero, and both unmake paths restore it from StateInfo.
+    int      plies_from_null;
 
     // Full move number (starts at 1, incremented after Black's move)
     int      full_move_number;
@@ -135,6 +205,41 @@ struct Board {
     // configurations are identical, which is the precondition the pawn
     // evaluation cache in eval.cpp relies on.
     uint64_t pawn_hash;
+
+    // Zobrist keys over three more classes of pieces, in the manner of
+    // pawn_hash: each covers only the placement of its class -- no side to
+    // move, no castling rights, no en passant -- so two positions share it
+    // exactly when that class stands the same way in both. The search's
+    // correction history (search.h) learns, per key, how far the evaluation
+    // misses positions with that arrangement:
+    //   minor_hash       the knights, the bishops and both kings;
+    //   major_hash       the rooks, the queens and both kings;
+    //   nonpawn_hash[c]  every piece of color c but its pawns, king
+    //                    included.
+    // The kings belong to all three classes: an arrangement of pieces is
+    // keyed together with the kings, whose squares decide much of what the
+    // evaluation makes of it (king safety above all). The same three
+    // helpers as hash maintain them (piece_class_keys() in board.cpp),
+    // XORing the piece's piece_square entry into each key its class belongs
+    // to. As with psq, nothing is saved in StateInfo: unmake_move() runs the
+    // helpers in reverse, which XORs the same entries out again, and a null
+    // move moves no piece. set_fen() builds them from zero by placing every
+    // piece.
+    uint64_t minor_hash;
+    uint64_t major_hash;
+    uint64_t nonpawn_hash[2];
+
+    // Material and piece-square sums of each side's pieces, indexed by
+    // Color (see PsqAccumulator above). Maintained by the same three helpers
+    // as hash: put_piece adds the entries of the piece it places,
+    // remove_piece subtracts them, move_piece trades the weights of the
+    // origin square for those of the destination. Unlike hash, nothing is
+    // saved in StateInfo: unmake_move() calls the helpers in reverse, which
+    // restores the sums exactly, and a null move moves no piece. set_fen()
+    // adds them up from zero by placing every piece with put_piece. The
+    // weights come from eval_weights[], which never changes while the engine
+    // runs (see its declaration in eval.h).
+    PsqAccumulator psq[2];
 
     // -------------------------------------------------------------------------
     // HISTORY STACK
@@ -156,7 +261,16 @@ struct Board {
     // FEN (Forsyth-Edwards Notation) is the standard way to describe a position.
     // Example starting position FEN:
     //   "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
-    void set_fen(const std::string& fen);
+    // The input is validated before anything is changed: on success the
+    // board holds the new position and the function returns true; on
+    // failure the board is left untouched, the function returns false and,
+    // if 'error' is not null, *error receives a short ASCII reason (e.g.
+    // "black has no king"). Harmless inconsistencies (stale castling rights,
+    // an impossible en passant square) are normalized, not rejected, and an
+    // en passant square is kept only when the side to move can capture
+    // there legally, as make_move() does. The full list of checks is at the
+    // definition in board.cpp.
+    bool set_fen(const std::string& fen, std::string* error = nullptr);
 
     // Return the FEN string for the current position
     std::string get_fen() const;
@@ -258,9 +372,18 @@ struct Board {
     // Examples: "e4", "Nf3", "Bxd5", "O-O", "e8=Q+", "Rxd1#"
     std::string move_to_san(Move m) const;
 
-    // Returns true if the current position has occurred before in the game
-    // history. Used to detect draws by threefold repetition.
+    // Returns true if the current position has occurred before in the line
+    // that led to it: the game moves and the search's moves, back to the
+    // last capture or pawn move and never past the position the last null
+    // move created. The search scores a single repetition as a draw.
     bool is_repetition() const;
+
+    // Returns true if any position of that same window -- the current one
+    // or an earlier one -- has occurred twice in it: a repetition already
+    // happened since the last capture or pawn move. The tablebases' ranking
+    // of the root (Syzygy::rank_root()) asks it: after a repetition a win
+    // must make progress, or a third occurrence draws it.
+    bool has_repeated() const;
 
     // -------------------------------------------------------------------------
     // DEBUG

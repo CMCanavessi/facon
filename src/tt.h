@@ -1,16 +1,18 @@
 // =============================================================================
-// Last modified: 2026-07-17 09:25
+// Last modified: 2026-10-25 01:15
 // tt.h -- Transposition Table
 //
 // A hash table that caches search results to avoid re-searching positions
 // we've already analyzed. Indexed by the Zobrist hash of the position.
 //
-// Uses a fixed-size array. Collision resolution: depth-preferred with
-// generation-based aging. New entries can replace existing entries when
-// the slot is empty, the position matches (hash hit), the new depth is at
-// least as great as the stored depth, OR the stored entry is from an old
-// generation (the search has moved on and the old entry is no longer
-// relevant). Each slot holds exactly one TTEntry.
+// The table is an array of buckets, each one a 64-byte cache line holding
+// four entries, so a probe costs one memory access whatever entry it finds.
+// A position may sit in any entry of its bucket: a store replaces the same
+// position, an empty entry or the least valuable one (deep and recent beats
+// shallow and old). Each entry carries the position's full key folded into
+// its data, so an entry two threads wrote at once never passes for a valid
+// one. The bucket of a key is chosen by multiply-shift, so the table can
+// have any size, not only a power of two.
 //
 // Facon 1.0 -- Oxido
 //   - Initial implementation: Zobrist-indexed fixed-size hash table, always-
@@ -75,6 +77,73 @@
 //     and the freed bytes hold the node's evaluation (EVAL_NONE for
 //     in-check nodes). store() takes the eval; probe() returns it with the
 //     entry. Entries remain exactly 16 bytes (static_assert enforced).
+//
+// Facon 1.8 -- Cabo
+//   - The Hash option is obeyed as given: resize() allocates exactly the
+//     size requested, with no cap to the available RAM, and a request the
+//     system refuses ends the engine with a message (tt.cpp).
+//     HASH_RAM_RESERVE_MB, the RAM the cap left free, is gone with it. A
+//     resize that lands on the current size only clears the table in
+//     place.
+//   - HASH_MAX_MB raised from 1 TiB to 64 TiB, the largest power of two
+//     below the address space of an x86-64 process.
+//   - size_mb(): the size allocated now, which bench saves before setting
+//     its own and gives back afterwards.
+//   - new_search()'s comment names its caller as it is now,
+//     SearchWorker::go() (the search functions moved into SearchWorker).
+//   - The table is rebuilt once for what it has to serve: several search
+//     threads sharing it, and tables of hundreds of gigabytes.
+//       * Buckets: four 16-byte entries in one 64-byte cache line, aligned
+//         to it (TTBucket). Each position had one possible slot, and every
+//         collision evicted something; now it has four, at the same cost
+//         of one cache miss per probe.
+//       * An entry is two 64-bit words, its data and its key XOR its data
+//         (TTEntry). A probe accepts an entry only if the two words give
+//         back the key: an entry one thread wrote half of while another
+//         wrote the other half reads as absent, instead of handing the
+//         search a score of one position with the move of another. The
+//         words are read and written as relaxed atomics (tt.cpp), which on
+//         x86-64 are plain loads and stores, so concurrent threads never
+//         race in the sense of the language. The full key stays: a 16-bit
+//         key would fit more entries in a line, but this one also tells
+//         torn entries apart and makes a false match practically
+//         impossible.
+//       * The bucket of a key is the high half of key * bucket count, in
+//         128 bits (index()): any number of buckets works, so the table
+//         uses the size requested instead of rounding it down to a power of
+//         two (Hash 1000 used to give 512 MB).
+//       * Replacement: the same position is overwritten unless its entry is
+//         from this search and deeper by more than TT_SAME_POSITION_MARGIN
+//         plies, and the new result is not exact -- so a shallow result,
+//         a depth-0 one included, cannot wipe out a deep one. Another
+//         position takes an empty entry, or else the one worth least: depth
+//         minus TT_AGE_WEIGHT per search of age. A store always lands
+//         somewhere unless the same position keeps its entry.
+//         store() returns what it did (TTStore) for the search profile.
+//       * probe() refreshes the generation only of an entry from an earlier
+//         search, so most hits write nothing.
+//       * prefetch(): the search asks for the bucket of a child position as
+//         soon as its key is known, so the child's probe finds it in cache.
+//       * probe() returns the entry decoded (TTData); the stored layout is
+//         private to tt.cpp.
+//       * Every field is guaranteed to fit: static_asserts on the scores,
+//         and store() clamps the evaluation and the depth.
+//       * score_to_tt() and score_from_tt() test the mate range by name
+//         (SCORE_MATE_MIN, types.h) instead of repeating it as a literal.
+//   - The clear is deferred and shared among the search threads. resize()
+//     allocates the table without writing to it and marks it to be cleared
+//     (clear_pending()), and request_clear() marks it too ("ucinewgame").
+//     The search's pool clears a marked table at "isready" or before its
+//     next search (Search::clear_tt_if_pending(), search.h), each thread
+//     zeroing a part of it (clear_part(), then clear_done()): a table of
+//     hundreds of gigabytes is cleared in a fraction of the time one thread
+//     takes, whatever order the "Hash" and "Threads" options come in, and
+//     each part is first written by the thread that clears it, which on a
+//     machine with several memory nodes spreads the table over them.
+//     clear() still clears the whole table at once, on the calling thread
+//     ("bench", "precision").
+//   - score_to_tt() and score_from_tt() adjust every decisive score by the
+//     ply: the tablebase band's (types.h) as well as the mates'.
 // =============================================================================
 
 #pragma once
@@ -91,16 +160,16 @@
 // and the enforcement in resize() all read these constants, so the range
 // the engine advertises and the range it enforces cannot diverge.
 
-constexpr int HASH_MIN_MB     = 1;        // Smallest usable table
-constexpr int HASH_MAX_MB     = 1048576;  // 1 TiB
-constexpr int HASH_DEFAULT_MB = 16;       // Constructor and UCI option default
+constexpr int HASH_MIN_MB     = 1;   // Smallest usable table
+constexpr int HASH_DEFAULT_MB = 16;  // Constructor and UCI option default
 
-// Physical-RAM headroom (in MB) that resize() leaves untouched when capping
-// an oversized request: room for the engine's own allocations, the GUI and
-// normal OS jitter. A table pushed into swap turns TT probes into disk
-// seeks, so staying inside physical RAM matters more than table size.
-// See available_physical_mb() in tt.cpp.
-constexpr int HASH_RAM_RESERVE_MB = 128;
+// 64 TiB (2^26 MB). No table can outgrow the address space of the process:
+// 128 TiB on x86-64 (47-bit user addresses, on Linux and on Windows),
+// shared with everything else the process maps. 2^26 MB is the largest
+// power of two below it. Every quantity derived from it fits its type: the
+// size in an int (testers such as fastchess also read a UCI spin value as
+// a 32-bit int), 2^40 buckets for index(), 2^46 bytes in 64-bit arithmetic.
+constexpr int HASH_MAX_MB = 67108864;
 
 // =============================================================================
 // BOUND TYPE
@@ -115,61 +184,110 @@ enum BoundType : uint8_t {
 };
 
 // =============================================================================
-// GENERATION + BOUND PACKING
+// FIELD RANGES
 // =============================================================================
-// We pack the entry's generation (when it was last written or refreshed) and
-// its bound type into a single byte, leaving the entry size at 16 bytes.
+// The stored score and evaluation are 16-bit fields, and the depth an 8-bit
+// one. Every score the search produces is within +/-SCORE_INFINITE, and
+// score_to_tt() moves a mate score by at most the ply, below MAX_PLY: both
+// together fit an int16. store() clamps the evaluation into the field and
+// the depth to its maximum (tt.cpp), so no value can wrap around.
+
+static_assert(SCORE_INFINITE + MAX_PLY <= INT16_MAX,
+              "a stored score must fit the 16-bit score field");
+
+// Sentinel for "no static eval stored" (nodes in check do not evaluate).
+// INT16_MIN is far outside any legal score, mate range included, and store()
+// keeps every real evaluation above it.
+constexpr int16_t EVAL_NONE = INT16_MIN;
+
+// The deepest depth the 8-bit field holds. Searches never come near it
+// (the iterative deepening stops at MAX_PLY - 1); store() clamps to it.
+constexpr int TT_DEPTH_MAX = 255;
+
+// =============================================================================
+// REPLACEMENT PARAMETERS
+// =============================================================================
+// Starting values, to be tuned with the other search parameters.
+
+// A store for a position already in the bucket keeps the old entry when the
+// old one is from the current search and was searched more than this many
+// plies deeper -- unless the new result is exact. A shallow result, even
+// one of depth 0, then cannot erase a deep result of the same search;
+// within this margin the newer result wins, as it always did.
+constexpr int TT_SAME_POSITION_MARGIN = 3;
+
+// Choosing which entry of a full bucket to replace, an entry is worth its
+// depth minus this many plies per search of age: an entry two searches old
+// counts as 16 plies shallower than it is. Entries still in use do not age,
+// since probe() refreshes them.
+constexpr int TT_AGE_WEIGHT = 8;
+
+// =============================================================================
+// TT DATA -- one entry, decoded
+// =============================================================================
+// What probe() hands the search. The stored form is two packed 64-bit words
+// (TTEntry below); this is the same content as plain fields.
+
+struct TTData {
+    Move      move;   // Best move found, or MOVE_NONE
+    Score     score;  // Search score as stored: score_from_tt() makes it
+                      // relative to the probing node's ply
+    Score     eval;   // Raw static evaluation of the node; EVAL_NONE in check
+    int       depth;  // Depth the score was searched to (0..TT_DEPTH_MAX)
+    BoundType bound;  // EXACT, LOWER or UPPER (never NONE on a hit)
+};
+
+// =============================================================================
+// STORE OUTCOME
+// =============================================================================
+// What a store() did, for the search profile (search.h): the counters there
+// follow this order.
+
+enum class TTStore : uint8_t {
+    EMPTY,          // Wrote into an empty entry
+    SAME_REPLACED,  // Overwrote the entry of the same position
+    SAME_KEPT,      // Left the same position's deeper entry as it was
+    OLDER_SEARCH,   // Replaced another position's entry from an earlier search
+    THIS_SEARCH     // Replaced another position's entry from this search
+};
+
+// =============================================================================
+// TT ENTRY AND BUCKET -- the stored form
+// =============================================================================
+// An entry is two 64-bit words. 'data' packs the fields (layout in tt.cpp:
+// move, score, eval, depth, generation and bound, exactly 64 bits); 'key'
+// holds the position's full Zobrist key XOR data. A probe accepts the entry
+// only when key ^ data gives back the key it looks for. An empty entry is
+// all zeros, whose bound reads BOUND_NONE.
 //
-//   bit layout:  GGGGGG BB
-//                 |      \-- bound type (2 bits, 4 values fit)
-//                 \-- generation (6 bits, 64 values, wraps cyclically)
-//
-// 64 generations is enough: a chess game rarely exceeds 100 moves, and the
-// modular arithmetic in age computation (see store()) handles wrap-around
-// correctly. An entry would have to be >63 generations old AND survive that
-// long without being overwritten by other criteria (depth, hash match) to
-// hit a wrap edge case -- in practice such entries are evicted long before.
+// The two words are written one after the other, and with several threads
+// another one may write the same entry in between: a reader can then see
+// one word of each write. The XOR ties them together, so such an entry
+// gives back a key that matches neither position, and reads as absent.
 
-inline BoundType bound_of(uint8_t gen_bound) {
-    return BoundType(gen_bound & 0x3);
-}
-
-inline uint8_t gen_of(uint8_t gen_bound) {
-    return gen_bound >> 2;
-}
-
-inline uint8_t make_gen_bound(uint8_t gen, BoundType bound) {
-    // gen is masked to 6 bits in case caller passes a wider value
-    return uint8_t((gen & 0x3F) << 2) | uint8_t(bound);
-}
-
-// =============================================================================
-// TT ENTRY -- 16 bytes exactly, no padding
-// =============================================================================
-
-// The move is stored in 16 bits: the engine's Move encoding uses exactly
-// bits 0..15 (from | to<<6 | type<<12 | promo<<14, see types.h), so the
-// truncation loses nothing and Move(move16) restores the full move. The
-// two bytes this frees hold the node's static evaluation, keeping the
-// entry at exactly 16 bytes -- same entries-per-MB as before the eval
-// channel existed.
 struct TTEntry {
-    uint64_t  hash;       // Full Zobrist hash for collision verification  (8 bytes)
-    uint16_t  move16;     // Best move, 16-bit encoding (see above)        (2 bytes)
-    int16_t   score;      // Search score (mate-distance adjusted)         (2 bytes)
-    int16_t   eval;       // Static eval of the node; EVAL_NONE in check   (2 bytes)
-    uint8_t   depth;      // Depth at which this entry was searched        (1 byte, max 255)
-    uint8_t   gen_bound;  // Packed generation (6 bits) + bound (2 bits)   (1 byte)
-
-    // The stored best move as a full Move. MOVE_NONE round-trips as 0.
-    Move best_move() const { return Move(move16); }
+    uint64_t key;   // Zobrist key XOR data
+    uint64_t data;  // Packed fields
 };
 
 static_assert(sizeof(TTEntry) == 16, "TTEntry must stay 16 bytes");
 
-// Sentinel for "no static eval stored" (nodes in check do not evaluate).
-// INT16_MIN is far outside any legal score, mate range included.
-constexpr int16_t EVAL_NONE = INT16_MIN;
+// The number of entries in a bucket: four 16-byte entries fill one 64-byte
+// cache line exactly.
+constexpr int TT_BUCKET_ENTRIES = 4;
+
+// A bucket: one cache line, aligned to it, so a probe reads all four
+// entries with a single memory access.
+struct alignas(64) TTBucket {
+    TTEntry entry[TT_BUCKET_ENTRIES];
+};
+
+static_assert(sizeof(TTBucket) == 64, "a bucket must be one 64-byte cache line");
+
+// Unsigned 128-bit integer for index(). A GCC/Clang extension (the only
+// compilers Facon builds with); __extension__ keeps -Wpedantic quiet about
+// it.
+__extension__ typedef unsigned __int128 tt_uint128;
 
 // =============================================================================
 // TRANSPOSITION TABLE
@@ -180,38 +298,67 @@ public:
     // Create a TT with the given size in megabytes
     explicit TranspositionTable(int mb = HASH_DEFAULT_MB);
 
-    // Resize and clear the table (used by the UCI "setoption Hash" command).
-    // The size is clamped to [HASH_MIN_MB, HASH_MAX_MB], capped to available
-    // physical RAM minus a reserve, and rounded down to a power of two.
-    // Allocation failures degrade to a smaller table instead of terminating
-    // the process (see tt.cpp for the full pipeline).
-    // Pass silent=true to suppress informational output (used internally
-    // during construction, before the engine banner is printed).
+    // Resize the table (used by the UCI "setoption Hash" command) and mark
+    // it to be cleared: the memory is allocated now and zeroed later, by
+    // the clear the mark asks for (clear_pending(), below). The size is
+    // clamped to [HASH_MIN_MB, HASH_MAX_MB] and allocated exactly, any
+    // number of megabytes: whether the machine can hold it is for whoever
+    // configures the engine to decide. If the system refuses the memory,
+    // the engine says so and exits (see tt.cpp). When the size equals the
+    // current one the table is only marked, with the same effect as a
+    // fresh allocation once it is cleared.
+    // Pass silent=true to suppress informational output (used during
+    // construction, before the engine banner is printed, and by bench).
     void resize(int mb, bool silent = false);
 
-    // Clear all entries (call at the start of a new game)
+    // The size of the table allocated now, in MB. bench saves it before
+    // measuring with its own size, and gives it back afterwards.
+    int size_mb() const { return mb_; }
+
+    // Clear all entries now, on the calling thread, and the mark with them
+    // ("bench" and "precision", between their searches, on their small
+    // table). No search may be running.
     void clear();
 
-    // Store a search result. Overwrites the existing entry at this hash slot
-    // when one of these conditions holds:
-    //   - The slot is empty.
-    //   - Same position (hash match).
-    //   - New depth >= stored depth.
-    //   - Stored entry is from an old generation (aging).
-    // If 'move' is MOVE_NONE and an entry already exists for this hash,
-    // the previously stored move is preserved.
-    void store(uint64_t hash, Move move, Score score, Score eval, int depth,
-               BoundType bound, int ply);
+    // The deferred clear. request_clear() marks the table to be cleared
+    // ("ucinewgame"); resize() marks it as well. While the mark stands the
+    // table holds nothing a search may read: every search clears a marked
+    // table before it starts. clear_pending() tells whether it does.
+    // Search::clear_tt_if_pending() (search.h) clears it with every search
+    // thread: each calls clear_part() for its own part -- 'part' of
+    // 'parts', parts of whole 2 MB blocks, the size of a huge page, so no
+    // two threads write the same page first -- and clear_done() then
+    // resets the generation and the mark. No search may be running.
+    void request_clear() { clear_pending_ = true; }
+    bool clear_pending() const { return clear_pending_; }
+    void clear_part(int part, int parts);
+    void clear_done();
 
-    // Probe the table. Returns true and fills 'entry' if a valid entry exists
-    // for this hash. Returns false if the slot is empty or hash doesn't match.
-    // Side effect: on a successful probe, the entry's generation is refreshed
-    // to the current generation. This protects entries that are still being
-    // used in the current search from being evicted as "old" by aging.
-    bool probe(uint64_t hash, TTEntry& entry);
+    // Store a search result for the position with this key. The same
+    // position's entry is overwritten unless it is from this search,
+    // deeper by more than TT_SAME_POSITION_MARGIN and the new result is not
+    // exact; otherwise the result takes an empty entry of the bucket, or
+    // the one worth least (depth minus TT_AGE_WEIGHT per search of age).
+    // If 'move' is MOVE_NONE and the same position is stored, its move is
+    // kept. Returns what it did, for the search profile.
+    TTStore store(uint64_t key, Move move, Score score, Score eval, int depth,
+                  BoundType bound, int ply);
+
+    // Probe the table. Returns true and fills 'out' if the bucket holds an
+    // entry for this key; false otherwise. Side effect: an entry stored in
+    // an earlier search is moved to the current generation, so that the
+    // replacement policy treats it as in use.
+    bool probe(uint64_t key, TTData& out);
+
+    // Ask the CPU to bring the bucket of this key into the cache, without
+    // waiting for it. The search calls it as soon as a child position's
+    // key is known, so that the child's probe does not wait for memory.
+    void prefetch(uint64_t key) const {
+        __builtin_prefetch(&buckets_[index(key)]);
+    }
 
     // Increment the generation counter. Called once at the start of each
-    // search (Search::go()) so entries stored in previous searches age
+    // search (SearchWorker::go()) so entries stored in previous searches age
     // naturally and become eligible for replacement when slots are contested.
     void new_search();
 
@@ -226,34 +373,49 @@ public:
     void print_info() const;
 
 private:
-    std::unique_ptr<TTEntry[]> table_; // Flat array of entries (nothrow-allocated)
-    uint64_t             mask_;        // Bitmask for index computation (size - 1)
-    uint64_t             size_;        // Number of entries (always a power of two)
-    int                  mb_;          // Actually allocated size in MB (for print_info())
-    uint8_t              generation_;  // Current generation counter (6 bits, wraps at 64)
+    // The allocation (nothrow), larger than the table by the alignment, so
+    // that the table can start on an aligned address inside it.
+    std::unique_ptr<unsigned char[]> memory_;
+    TTBucket* buckets_      = nullptr;  // The table: aligned, inside memory_
+    uint64_t  bucket_count_ = 0;        // Number of buckets (any count >= 1)
+    int       mb_           = 0;        // Allocated size in MB (print_info(), size_mb())
+    uint8_t   generation_   = 0;        // Current generation (6 bits, wraps at 64)
+    bool      clear_pending_ = false;   // Marked to be cleared (request_clear())
 
-    // Map a Zobrist hash to a table index using bitmasking (fast modulo)
-    inline uint64_t index(uint64_t hash) const { return hash & mask_; }
+    // Allocate a table of exactly this many megabytes, not yet zeroed: the
+    // caller marks it to be cleared. Returns false when the memory is not
+    // available (the previous table is already freed). See tt.cpp.
+    bool allocate(uint64_t mb);
+
+    // The bucket of a key: the high 64 bits of key * bucket_count_, which is
+    // uniform over [0, bucket_count_) for any count. It reads the key's high
+    // bits, and verification compares the whole key, so no bit is spent
+    // twice.
+    uint64_t index(uint64_t key) const {
+        return uint64_t((tt_uint128(key) * bucket_count_) >> 64);
+    }
 };
 
 // =============================================================================
-// MATE SCORE ADJUSTMENT
+// DECISIVE SCORE ADJUSTMENT
 // =============================================================================
-// Mate scores encode distance-to-mate in plies. When stored in the TT they
-// must be adjusted relative to the current ply so that a hit from a different
-// search depth still produces the correct mate distance at the root.
+// Mate and tablebase scores encode a distance in plies from the root: to the
+// mate, or to the position a tablebase decided (is_decisive_score(),
+// types.h). When stored in the TT they must be adjusted relative to the
+// current ply so that a hit from a different search depth still produces the
+// correct distance at the root.
 
 // Adjust score before storing: make it relative to the TT (add ply offset)
 inline Score score_to_tt(Score s, int ply) {
-    if (s >=  SCORE_MATE - 512) return s + ply;
-    if (s <= -SCORE_MATE + 512) return s - ply;
+    if (s >=  SCORE_TB_WIN_MIN) return s + ply;
+    if (s <= -SCORE_TB_WIN_MIN) return s - ply;
     return s;
 }
 
 // Adjust score after retrieval: make it relative to the current search ply
 inline Score score_from_tt(Score s, int ply) {
-    if (s >=  SCORE_MATE - 512) return s - ply;
-    if (s <= -SCORE_MATE + 512) return s + ply;
+    if (s >=  SCORE_TB_WIN_MIN) return s - ply;
+    if (s <= -SCORE_TB_WIN_MIN) return s + ply;
     return s;
 }
 

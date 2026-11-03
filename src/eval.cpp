@@ -1,21 +1,27 @@
 // =============================================================================
-// Last modified: 2026-09-18 22:32
+// Last modified: 2026-10-07 14:05
 // eval.cpp -- Static position evaluation
 //
-// Implements evaluate(), the function that assigns a static score (in
+// Implements the static evaluation: evaluate(), which assigns a score (in
 // centipawns, from the side-to-move's perspective) to a board position
-// without performing any search. Components:
+// without performing any search, together with the coefficient trace and the
+// per-group breakdown of the "eval" command -- all three produced by one
+// walk over the position (see THE EVALUATION WALK below). Components:
 //
 //   - Material balance (piece values from eval.h)
 //   - Piece-square tables (tapered MG/EG, defined below)
-//   - King safety (tunable linear terms: per-attacker-type weights plus
-//     attacker-count buckets on the king zone)
-//   - Piece tropism (tunable per-piece bonus for proximity to the enemy king,
-//     bucketed by Chebyshev distance)
 //   - Pawn structure (isolated, doubled, backward, passed, connected)
 //   - Positional terms (mobility, open files, rook on 7th, bishop pair,
-//     knight outposts)
+//     knight and bishop outposts)
+//   - Piece tropism (tunable per-piece bonus for proximity to the enemy king,
+//     bucketed by Chebyshev distance)
+//   - King safety: attackers on the king zone (per-attacker-type weights plus
+//     attacker-count buckets), pawn shelter and storm, open files toward the
+//     king and safe checks
+//   - Threats (what is attacked, and by what)
+//   - Tempo and passed-pawn refinements
 //   - Mopup term (drives toward mate in pawnless winning endings)
+//   - Endgame scaling (shrinks drawish material signatures toward zero)
 //
 // Output convention: positive = good for the side to move, negative = bad.
 // All values are in centipawns (100 = one pawn). Game phase is tracked on
@@ -357,108 +363,156 @@
 //     positional_eval() and the parallel walk in trace_evaluate(). The
 //     counting itself lives in one shared function so the two paths cannot
 //     disagree about what a threat is.
+//
+// Facon 1.8 -- Cabo
+//   - One evaluation walk. evaluate(), trace_evaluate() and the breakdown
+//     behind the "eval" command used to be three walks written separately
+//     and kept in step by hand, and the third had drifted: its total left out
+//     the threat term, and the endgame scale it applied was never shown,
+//     while its comments promised a bit-exact total and a scale row. Now one
+//     class template, EvalWalk<Recorder>, computes the score with the same
+//     code in every mode. Every tuned term passes through one function,
+//     term(), which adds its weights to the running poles and hands the term
+//     to a recorder: an empty one for evaluate(), whose calls compile to
+//     nothing; one that counts coefficients for the trace; one that keeps
+//     per-group, per-side poles for the breakdown. A term is written once,
+//     so the three outputs cannot disagree about it.
+//   - Each piece's attack set is computed once. The piece sweep visits every
+//     knight, bishop, rook and queen of a side a single time and feeds, from
+//     that one attack set, mobility, the count of attackers on the enemy king
+//     zone and the per-type attack maps; the safe checks and the threats read
+//     those maps afterwards. Before, a slider's magic lookup ran four times
+//     per evaluation (its mobility, the enemy king's zone, the defender's map,
+//     the attacker's reach). Tropism and the bishop outpost ride the same
+//     pass instead of a second loop over the pieces. The values are identical,
+//     so the bench signature does not move.
+//   - The pawn cache moved into EvalContext (eval.h), owned by the caller, so
+//     the static table and its FACON_NO_PAWN_CACHE build switch are gone. Only
+//     evaluate() reads the cache: the trace and the breakdown need every term,
+//     so they always compute the pawn structure, which makes trace_evaluate()
+//     safe to call from several threads as it is.
+//   - The mopup decision and the endgame scale are taken once, by the walk,
+//     from its own running score; the trace used to rebuild that score twice
+//     with a temporary blend just to decide them. cannot_force_mate() is the
+//     only definition of insufficient mating material (the breakdown kept a
+//     copy of its conditions to explain a missing mopup; it now reports the
+//     walk's own reason), and mopup_eval() became mopup_bonus(), without the
+//     guard the walk now applies before calling it.
+//   - The material + PST loop takes each piece's slot from a table, without a
+//     switch per lookup; pst_mg_value() and pst_eg_value() are gone. The
+//     passed-pawn test is written once, in is_passed_pawn(), which the pawn
+//     structure now uses too.
+//   - Comment corrections: the pawn cache is 256 KB (16-byte entries), not
+//     192 KB; the passed-pawn bonus of relative rank 1 is reachable and fitted
+//     (only ranks 0 and 7 stay zero); the backward-pawn note said isolated
+//     pawns were excluded, but the code never excluded them (a pawn can carry
+//     both penalties, as it always could); several helpers were still
+//     described as returning blended scores; two section banners were out of
+//     place. The banners of the eval_weights[] initialiser follow the
+//     WEIGHT_GROUPS table, and its rows the layout the calibration tool emits;
+//     values unchanged.
+//   - evaluate() takes material and the piece-square terms from the board.
+//     Board keeps each side's sums of exactly these entries current as
+//     pieces move (Board::psq, maintained in board.cpp), so the walk adds
+//     White's sums minus Black's instead of visiting every piece; the
+//     values are identical, and the bench signature does not move. The
+//     trace and the breakdown still visit the pieces, because they record
+//     each term, so their checks against evaluate() compare the board's
+//     running sums with a count from scratch. The piece-square slot table
+//     moved to eval.h with pst_slot(), which the board's helpers and the
+//     walk share.
 // =============================================================================
 
 #include "eval.h"
 #include "bitboard.h"
-#include <algorithm>  // std::max
-#include <iostream>   // std::cout in evaluate_verbose
-#include <iomanip>    // std::setw in evaluate_verbose
+#include <algorithm>  // std::max, std::min
+#include <cstdlib>    // std::abs
 
 // =============================================================================
 // EVAL_WEIGHTS DEFINITION AND INITIAL VALUES
 // =============================================================================
 // `eval_weights[NUM_WEIGHTS]` holds every tunable weight in the evaluation.
-// The array is grouped (see the WeightGroup enum in eval.h for the layout).
-// At program startup it is initialised to the hand-set values that previous
-// versions held as named compile-time constants; tuning then replaces these
-// initial entries with optimised values.
+// The WEIGHT_GROUPS table in eval.h is its layout, and each banner below is
+// that table's row for the group: name, slots, and what the group holds. The
+// values come from the calibration tool, which emits this block in exactly
+// this form (same banners, same rows), so a new fit replaces it without hand
+// editing.
 //
 // IMPORTANT: this is not `const`. The whole point of centralising the weights
 // is that they can be mutated in place during tuning. Read-only callers (the
-// eval hot path) treat the array as read-only by convention; only the tuning
+// evaluation walk) treat the array as read-only by convention; only the tuning
 // driver writes to it.
 //
-// Layout reminder (consult eval.h for the authoritative definition):
+// Notation. Every group stores (MG, EG) pairs, so each row reads mg, eg, mg,
+// eg, ... with two spaces between one pair and the next. A piece-square table
+// takes eight rows of eight squares: the first row is rank 1 (a1..h1) and the
+// last is rank 8, from White's perspective (index 0 = a1, index 63 = h8).
+// Black pieces are mirrored vertically (sq ^ 56) before indexing; see the
+// piece-square section below.
 //
-//   [  0,  16)  PAWN_STRUCT      -- 4 features * (MG, EG), slots 8..15 reserved
-//   [ 16,  32)  PASSED_BONUS     -- 8 ranks  * (MG, EG); ranks 0/1/7 stay zero
-//   [ 32,  40)  MOBILITY         -- 4 piece types * (MG, EG)
-//   [ 40,  46)  ROOK_BONUSES     -- 3 features * (MG, EG)
-//   [ 46,  48)  BISHOP_PAIR      -- 1 feature  * (MG, EG)
-//   [ 48,  52)  KNIGHT_OUTPOST   -- 2 tiers   * (MG, EG)
-//   [ 52, 180)  PST_PAWN         -- 64 squares * (MG, EG), interleaved
-//   [180, 308)  PST_KNIGHT       -- ...
-//   [308, 436)  PST_BISHOP       -- ...
-//   [436, 564)  PST_ROOK         -- ...
-//   [564, 692)  PST_QUEEN        -- ...
-//   [692, 820)  PST_KING         -- only PST whose MG and EG differ initially
-//
-// Notation in the PST blocks below. Each row of a PST holds (mg, eg) pairs
-// for the eight files of one rank. For example, "(  5,  5)" in the pawn PST
-// block at the row labelled "rank 2" means MG = 5, EG = 5 for the a2 square
-// (when reading file 0..7 left to right). White's perspective: index 0 = a1,
-// index 63 = h8. Black pieces are mirrored vertically inside the lookup
-// helpers (sq ^ 56) before indexing.
+// Material folded into the piece-square tables. The fit modelled material as
+// five parameters of its own, while PIECE_VALUE stays fixed at
+// 100/320/330/500/900; the fitted material was then folded into the tables,
+// each entry holding fitted_material + fitted_entry - PIECE_VALUE (per
+// phase), so the evaluation reproduces what the fit optimised. That is why
+// the queen table runs from about +90 to +230 in MG and +300 to +490 in EG,
+// and the rook table's EG entries all sit above +130: the fit valued those
+// pieces above their fixed PIECE_VALUE, and the difference lives in the
+// table. The king table carries no fold (the king's material value is 0).
 //
 // All values are in centipawns (100 cp = one pawn). Negative entries are
-// penalties for bad squares; positive entries are bonuses.
-//
-// MG and EG explanations per PST follow the table that initialises them.
-// In 1.6's starting state every MG and EG pair has identical values for all
-// non-king PSTs; the king PST already has different MG and EG values because
-// king behaviour inverts between phases (corner in MG, centre in EG).
+// penalties for the side that owns the feature; positive entries are bonuses.
 
 int eval_weights[NUM_WEIGHTS] = {
-// ---- PAWN_STRUCT (offsets 0..15): 4 used + 4 reserved padding ----
+// ---- PAWN_STRUCT (offsets 0..15): isolated, doubled, backward, connected; slots 8..15 reserved ----
       -10,   -9,     -4,  -21,      1,   -5,     12,    9,      0,    0,      0,    0,      0,    0,      0,    0,
-// ---- PASSED_BONUS (offsets 16..31): by rank (ranks 0 and 7 unreachable=0) ----
-        0,    0,    -26,  -37,    -38,  -22,    -37,   16,     -10,   56,      -10,  132,     27,  173,      0,    0,
-// ---- MOBILITY (offsets 32..39) ----
+// ---- PASSED_BONUS (offsets 16..31): passed pawn by relative rank; ranks 0 and 7 unreachable, kept at 0 ----
+        0,    0,    -26,  -37,    -38,  -22,    -37,   16,    -10,   56,    -10,  132,     27,  173,      0,    0,
+// ---- MOBILITY (offsets 32..39): safe squares per knight, bishop, rook, queen ----
         7,    4,      7,    5,      3,    4,      4,    1,
-// ---- ROOK_BONUSES (offsets 40..45) ----
+// ---- ROOK_BONUSES (offsets 40..45): rook on an open file, a semi-open file, the seventh rank ----
        36,    3,     14,   13,     -3,   36,
-// ---- BISHOP_PAIR (offsets 46..47) ----
+// ---- BISHOP_PAIR (offsets 46..47): both bishops on the board ----
        24,   72,
-// ---- KNIGHT_OUTPOST (offsets 48..51) ----
-       19,   -14,     38,   19,
-// ---- PST_PAWN (offsets 52..179) -- material folded in ----
+// ---- KNIGHT_OUTPOST (offsets 48..51): knight outpost, reachable and pawn-supported tiers ----
+       19,  -14,     38,   19,
+// ---- PST_PAWN (offsets 52..179): pawn square table, material folded in ----
       -20,   13,    -20,   13,    -20,   13,    -20,   13,    -20,   13,    -20,   13,    -20,   13,    -20,   13,
       -42,   33,    -36,   30,    -28,   23,    -36,   18,    -20,   31,     -9,   22,      1,   12,    -35,   11,
       -50,   29,    -43,   25,    -35,   18,    -32,   20,    -21,   19,    -25,   18,    -14,   11,    -29,    9,
-      -40,   36,    -41,   35,    -25,   19,     -14,   11,     -10,   10,     -12,   15,    -23,   22,    -28,   15,
-      -34,   55,    -24,   44,    -20,   29,     -16,   13,      6,    10,      -3,   20,     -9,   33,    -23,   30,
+      -40,   36,    -41,   35,    -25,   19,    -14,   11,    -10,   10,    -12,   15,    -23,   22,    -28,   15,
+      -34,   55,    -24,   44,    -20,   29,    -16,   13,      6,   10,     -3,   20,     -9,   33,    -23,   30,
        -9,   76,    -19,   82,     13,   45,     20,   11,     34,    5,     55,   27,     26,   62,    -13,   65,
-       25,   97,     31,   87,     15,   98,     52,   48,     30,   51,     21,   67,    -47,   101,    -71,  115,
+       25,   97,     31,   87,     15,   98,     52,   48,     30,   51,     21,   67,    -47,  101,    -71,  115,
       -20,   13,    -20,   13,    -20,   13,    -20,   13,    -20,   13,    -20,   13,    -20,   13,    -20,   13,
-// ---- PST_KNIGHT (offsets 180..307) ----
+// ---- PST_KNIGHT (offsets 180..307): knight square table, material folded in ----
         0,    8,     38,    3,     44,   25,     61,   26,     65,   27,     71,   15,     43,   12,     39,    1,
        35,   13,     48,   28,     62,   37,     78,   34,     80,   33,     77,   32,     73,   16,     68,   24,
-       41,   23,     66,   38,     72,   45,     84,   57,     100,   54,     84,   39,     89,   33,     67,   26,
-       52,   43,     72,   51,     86,   64,     92,   62,     101,   68,     100,   57,     103,   46,     76,   31,
-       56,   55,     73,   59,     90,   67,     86,   74,     82,   78,     110,   65,     85,   64,     84,   44,
+       41,   23,     66,   38,     72,   45,     84,   57,    100,   54,     84,   39,     89,   33,     67,   26,
+       52,   43,     72,   51,     86,   64,     92,   62,    101,   68,    100,   57,    103,   46,     76,   31,
+       56,   55,     73,   59,     90,   67,     86,   74,     82,   78,    110,   65,     85,   64,     84,   44,
        39,   49,     58,   55,     60,   69,     69,   74,     77,   73,     92,   51,     56,   52,     39,   41,
-       34,   30,     56,   42,     57,   50,     67,   52,     57,   44,     77,   41,     37,   44,     46,    12,
+       34,   30,     56,   42,     57,   50,     67,   52,     57,   44,     77,   41,     37,   44,     46,   12,
       -92,  -47,    -60,   18,    -30,   46,     11,   33,     38,   41,    -27,   19,    -71,   28,    -56,  -68,
-// ---- PST_BISHOP (offsets 308..435) ----
-       78,    -2,     98,   22,     75,    8,     75,   16,     82,   13,     72,   21,     91,    4,     104,  -26,
-       84,   13,     89,    6,     101,    7,     80,   20,     92,   20,     100,   14,    111,   12,     94,   -7,
+// ---- PST_BISHOP (offsets 308..435): bishop square table, material folded in ----
+       78,   -2,     98,   22,     75,    8,     75,   16,     82,   13,     72,   21,     91,    4,    104,  -26,
+       84,   13,     89,    6,    101,    7,     80,   20,     92,   20,    100,   14,    111,   12,     94,   -7,
        68,   15,     96,   27,     93,   28,     90,   32,     93,   39,     97,   30,     96,   21,     96,    6,
-       71,   19,     62,   30,     80,   34,     105,   29,     99,   30,     82,   33,     78,   32,     92,    5,
+       71,   19,     62,   30,     80,   34,    105,   29,     99,   30,     82,   33,     78,   32,     92,    5,
        52,   32,     88,   32,     71,   33,     81,   46,     82,   37,     81,   40,     84,   35,     51,   40,
        59,   40,     60,   33,     55,   39,     44,   37,     45,   40,     77,   44,     63,   41,     48,   48,
        50,   22,     53,   32,     55,   33,     34,   45,     18,   40,     40,   39,     20,   42,     15,   32,
        43,   30,     20,   37,     20,   35,    -33,   50,    -39,   53,    -18,   34,     26,   32,      3,   19,
-// ---- PST_ROOK (offsets 436..563) ----
+// ---- PST_ROOK (offsets 436..563): rook square table, material folded in ----
        20,  155,     26,  153,     31,  159,     40,  150,     46,  143,     41,  147,     43,  143,     27,  139,
         8,  154,     13,  160,     27,  159,     31,  156,     36,  149,     42,  144,     61,  134,     22,  139,
-        5,  167,      10,  167,     17,  164,     20,  164,     30,  158,     32,  154,     64,  137,     38,  139,
-        4,  179,      9,  180,     18,  178,     26,  175,     23,  174,      16,  175,     42,  166,     23,  165,
-        11,  191,     32,  184,     30,  191,     20,  190,     19,  181,     36,  175,     39,  181,     23,  177,
-        10,  191,     41,  186,     33,  190,     17,  190,     33,  185,     44,  180,     81,  174,     35,  174,
+        5,  167,     10,  167,     17,  164,     20,  164,     30,  158,     32,  154,     64,  137,     38,  139,
+        4,  179,      9,  180,     18,  178,     26,  175,     23,  174,     16,  175,     42,  166,     23,  165,
+       11,  191,     32,  184,     30,  191,     20,  190,     19,  181,     36,  175,     39,  181,     23,  177,
+       10,  191,     41,  186,     33,  190,     17,  190,     33,  185,     44,  180,     81,  174,     35,  174,
        22,  157,     23,  167,     39,  169,     39,  164,      3,  172,     52,  158,     48,  152,     64,  143,
        29,  186,     32,  187,     26,  196,     17,  193,     12,  193,     35,  192,     38,  193,     50,  186,
-// ---- PST_QUEEN (offsets 564..691) ----
+// ---- PST_QUEEN (offsets 564..691): queen square table, material folded in ----
       190,  351,    199,  349,    206,  355,    206,  366,    210,  351,    196,  353,    206,  338,    202,  333,
       202,  353,    202,  363,    206,  369,    212,  371,    211,  376,    219,  353,    227,  323,    234,  300,
       195,  364,    200,  396,    199,  407,    196,  404,    201,  410,    208,  400,    223,  382,    216,  371,
@@ -467,29 +521,29 @@ int eval_weights[NUM_WEIGHTS] = {
       189,  394,    183,  403,    178,  429,    161,  433,    154,  443,    182,  424,    193,  397,    183,  403,
       174,  397,    162,  417,    164,  442,    127,  459,     90,  486,    157,  433,    146,  444,    202,  408,
       147,  405,    165,  398,    181,  415,    191,  408,    160,  415,    165,  419,    223,  358,    164,  399,
-// ---- PST_KING (offsets 692..819) -- no material fold (king=0) ----
+// ---- PST_KING (offsets 692..819): king square table, no material fold (king value 0) ----
        12,  -80,     37,  -56,     29,  -33,    -38,  -12,     11,  -37,    -28,  -20,     17,  -49,     20,  -92,
-       36,  -56,      3,  -20,      7,   -9,     -10,   -2,    -15,    1,     -8,   -8,     12,  -24,     17,  -50,
+       36,  -56,      3,  -20,      7,   -9,    -10,   -2,    -15,    1,     -8,   -8,     12,  -24,     17,  -50,
       -36,  -40,     -2,  -15,    -30,    3,    -23,   12,    -17,    9,    -32,    4,    -17,  -11,    -52,  -27,
-      -54,  -38,    -25,  -10,    -43,   13,    -83,   29,    -75,   27,    -47,   11,    -66,    2,   -136,   -10,
+      -54,  -38,    -25,  -10,    -43,   13,    -83,   29,    -75,   27,    -47,   11,    -66,    2,   -136,  -10,
       -41,  -26,     -9,   -1,    -36,   21,    -85,   36,    -82,   33,    -60,   28,    -61,   16,   -136,    5,
       -73,  -12,     76,    1,     18,   20,    -20,   33,     31,   32,     87,   19,     25,   21,    -17,   -5,
       -66,  -16,     18,    9,      4,   18,    110,   -2,     44,   13,     34,   30,     45,   22,    -30,    1,
       107, -112,    119,  -62,    110,  -43,     -3,   -1,     24,  -20,    -12,   -6,     44,  -16,    180, -132,
-// ---- KING_SAFETY (offsets 820..835): linear king-safety terms ----
+// ---- KING_SAFETY (offsets 820..835): king-zone attackers by type; attacker-count buckets 1, 2, 3, 4+ ----
        -9,    8,    -32,   -7,    -35,   11,    -20,  -20,     26,    1,     20,    1,    -20,   -6,   -121,   51,
-// ---- TROPISM (offsets 836..867): piece proximity to enemy king ----
+// ---- TROPISM (offsets 836..867): N, B, R, Q distance to the enemy king; buckets 1, 2, 3, 4+ ----
       -10,   32,    -10,   41,    -35,   62,    -69,   63,    -41,   24,    -28,   46,    -53,   56,    -72,   71,
       -22,   84,    -30,   83,    -58,   92,    -83,  102,      8,    0,    -29,  139,    -89,  144,   -120,  129,
-// ---- SHELTER_STORM (offsets 868..899): pawn shelter/storm ----
-       24,   -4,     11,    2,      -1,   -5,    -10,    2,     14,    1,      1,    6,     -2,   -1,     -3,   -3,
-       79,    10,    -10,  -20,     14,  -15,     22,  -19,      1,   28,    -22,  -12,     -4,  -15,     11,  -16,
-// ---- KING_SAFETY_V2 (offsets 900..915): open files + safe checks ----
+// ---- SHELTER_STORM (offsets 868..899): own-pawn shelter and enemy-pawn storm by file and distance ----
+       24,   -4,     11,    2,     -1,   -5,    -10,    2,     14,    1,      1,    6,     -2,   -1,     -3,   -3,
+       79,   10,    -10,  -20,     14,  -15,     22,  -19,      1,   28,    -22,  -12,     -4,  -15,     11,  -16,
+// ---- KING_SAFETY_V2 (offsets 900..915): open and semi-open files at the king; safe checks by type ----
       -41,  -11,    -19,   -7,    -18,   21,    -19,   23,   -106,   -5,    -39,  -22,   -102,    8,    -40,  -74,
-// ---- POSITIONAL2 (offsets 916..933): tempo + bishop-outpost + passer refinement ----
-       33,   30,     10,   -4,     41,    9,      5,  -10,      2,   13,    -13,  -52,      1,  -14,    -20,   27,     14,    7,
-// ---- THREAT (offsets 934..945): hand seeds, measured raw before any tuning ----
-// pawn-on-minor, pawn-on-major, minor-on-major, rook-on-queen, hanging, pawn-push
+// ---- POSITIONAL2 (offsets 916..933): tempo; bishop outpost; passer king distance, blockade, path, guard ----
+       33,   30,     10,   -4,     41,    9,      5,  -10,      2,   13,    -13,  -52,      1,  -14,    -20,   27,
+       14,    7,
+// ---- THREAT (offsets 934..945): pawn on minor/major, minor on major, rook on queen, hanging, push ----
        70,   28,     83,   -7,     61,    9,     72,   -2,     23,   22,     22,    5
 };
 
@@ -498,10 +552,9 @@ int eval_weights[NUM_WEIGHTS] = {
 // GAME PHASE DETECTION
 // =============================================================================
 // Returns a 0..256 weight used to blend middlegame and endgame evaluation
-// terms (mostly PSTs). 256 means "full non-pawn material on the board"
-// (startpos, treated as full middlegame); 0 means "only kings left" (pure
-// endgame). The transition is smooth: as material comes off, the weight
-// drops gradually.
+// terms. 256 means "full non-pawn material on the board" (startpos, treated
+// as full middlegame); 0 means "only kings left" (pure endgame). The
+// transition is smooth: as material comes off, the weight drops gradually.
 //
 // Each piece type contributes to the raw phase count:
 //   Knight=1, Bishop=1, Rook=2, Queen=4 (pawns and kings don't count)
@@ -509,11 +562,11 @@ int eval_weights[NUM_WEIGHTS] = {
 // The result is then scaled to 0..256 for easy use in fixed-point blending
 // (multiply by phase_mg / 256, no floating point needed).
 //
-// Contract: the function counts material PRESENT, not material absent. This
-// matches what consumers (king_safety, pst_mg_value / pst_eg_value, and the
-// per-block tapered functions) expect. (An earlier version of this function
-// inverted the count, with all the downstream symptoms one would expect; the
-// inversion was fixed in 1.5.)
+// Contract: the function counts material PRESENT, not material absent, so
+// 256 gives the middlegame poles their full weight and 0 the endgame poles --
+// what the single blend at the end of the evaluation walk expects. (An
+// earlier version of this function inverted the count, with all the
+// downstream symptoms one would expect; the inversion was fixed in 1.5.)
 
 static const int PHASE_VALUE[7] = { 0, 0, 1, 1, 2, 4, 0 };
 constexpr int TOTAL_PHASE = 24;  // 4 knights + 4 bishops + 4 rooks + 2 queens
@@ -532,185 +585,48 @@ static int game_phase(const Board& board) {
 }
 
 // =============================================================================
-// PST LOOKUP
+// GEOMETRY HELPERS
 // =============================================================================
-// Two helpers return the raw MG and EG table entries for a piece of type pt
-// for side c on square sq. The blend between them is done in the caller, not
-// here. Result is in centipawns, positive for "good square for this piece"
-// and negative for "bad square".
-//
-// The mirror for Black. All tables are written from White's perspective. To
-// look up a Black piece's value we mirror the square vertically so it indexes
-// the same conceptual position on the table:
-//
-//   black_idx = sq ^ 56
-//
-// XOR with 56 = 0b00111000 flips the three rank bits of the square index.
-// Example: a black rook on a8 (sq=56). 56 ^ 56 = 0, so it reads
-// eval_weights[PST_ROOK_START + 0*2 + (MG or EG offset)], the same entry a
-// white rook on a1 reads. Both rooks are on their starting square; the table
-// value is the same. Likewise b8 ^ 56 = b1, h5 ^ 56 = h4, etc.
-//
-// Why MG and EG are returned separately. Earlier in 1.6 a single pst_value()
-// function blended MG and EG internally and returned one number; the caller
-// (the evaluate() loop) just summed those blended numbers. That shape mixed
-// blending conventions: pawn_structure() and positional_eval() blend at the
-// very end (Option B), while the material+PST loop was blending per piece
-// (Option A). With MG == EG the two conventions are bit-identical in integer
-// arithmetic, but once tuning pulls them apart they diverge by a few cp per
-// position. Splitting pst_value() into pst_mg_value() and pst_eg_value() lets
-// the loop accumulate raw MG and EG totals and blend once at the end -- the
-// same shape the rest of the eval uses. With MG == EG (the initial state of
-// 1.6) the integer arithmetic identity
-//
-//   (V * p + V * (256 - p)) / 256 = (V * 256) / 256 = V
-//
-// guarantees that summing raw values and blending later gives the same result
-// summing already-blended values does, so bench signature is preserved.
 
-static int pst_mg_value(PieceType pt, Color c, Square sq) {
-    // Mirror Black's square so it indexes the table from White's perspective.
-    int idx = (c == WHITE) ? sq : (sq ^ 56);
-
-    // Each PST block in eval_weights is laid out as 64 squares * 2 phases,
-    // interleaved [sq*2+0]=MG, [sq*2+1]=EG. Per-piece base offsets are
-    // declared in eval.h.
-    switch (pt) {
-        case PAWN:   return eval_weights[PST_PAWN_START   + idx * 2 + 0];
-        case KNIGHT: return eval_weights[PST_KNIGHT_START + idx * 2 + 0];
-        case BISHOP: return eval_weights[PST_BISHOP_START + idx * 2 + 0];
-        case ROOK:   return eval_weights[PST_ROOK_START   + idx * 2 + 0];
-        case QUEEN:  return eval_weights[PST_QUEEN_START  + idx * 2 + 0];
-        case KING:   return eval_weights[PST_KING_START   + idx * 2 + 0];
-        // NO_PIECE_TYPE should never reach this function in legal positions.
-        // Returning 0 is defensive -- it keeps a stray call harmless rather
-        // than reading random memory or crashing.
-        default: return 0;
-    }
+// Chebyshev distance between two squares: max(|file diff|, |rank diff|), i.e.
+// the number of king moves between them. Range 0..7. Used by tropism (piece
+// to enemy king) and by the passed-pawn king distances.
+//
+// Note this is deliberately a DIFFERENT metric from the Manhattan
+// king_distance() used by mopup: mopup models corralling a lone king toward
+// a corner (where Manhattan is the calibrated, validated choice), whereas
+// tropism models concentric king-pressure rings. Same idea (king distance),
+// different geometry, each suited to its purpose.
+static inline int chebyshev_distance(Square a, Square b) {
+    return std::max(std::abs(file_of(a) - file_of(b)),
+                    std::abs(rank_of(a) - rank_of(b)));
 }
 
-static int pst_eg_value(PieceType pt, Color c, Square sq) {
-    // Same mirror as pst_mg_value -- the two functions index the same square,
-    // just read the EG slot (offset + 1) instead of the MG slot (offset + 0).
-    int idx = (c == WHITE) ? sq : (sq ^ 56);
-    switch (pt) {
-        case PAWN:   return eval_weights[PST_PAWN_START   + idx * 2 + 1];
-        case KNIGHT: return eval_weights[PST_KNIGHT_START + idx * 2 + 1];
-        case BISHOP: return eval_weights[PST_BISHOP_START + idx * 2 + 1];
-        case ROOK:   return eval_weights[PST_ROOK_START   + idx * 2 + 1];
-        case QUEEN:  return eval_weights[PST_QUEEN_START  + idx * 2 + 1];
-        case KING:   return eval_weights[PST_KING_START   + idx * 2 + 1];
-        default: return 0;
-    }
+// Tropism bucket: maps a Chebyshev distance (>=1 in practice; a piece is
+// never on the enemy king's square) to its bucket index 0..3 for distances
+// {1, 2, 3, 4+}. Distance 0 would also map to bucket 0 but cannot occur.
+static inline int tropism_bucket(int dist) {
+    if (dist <= 1) return 0;
+    if (dist == 2) return 1;
+    if (dist == 3) return 2;
+    return 3;  // 4 or more
 }
 
-// =============================================================================
-// KING SAFETY
-// =============================================================================
-// Penalizes a king that has enemy pieces threatening its zone. The zone is
-// the king's square plus the 8 adjacent squares -- up to 9 squares in total,
-// fewer if the king is on an edge or in a corner.
-//
-// LINEAR, TUNABLE FORMULATION (Facon 1.6).
-//   Earlier versions used a quadratic penalty, penalty = total_weight^2 *
-//   SCALE, where each attacking piece type added a hand-set weight to
-//   total_weight. The quadratic captured a real effect -- two or three
-//   coordinating attackers are far more dangerous than one -- but it could
-//   not be fitted, because the fitting process optimises a strictly linear model
-//   (a w^2 term has a weight-dependent gradient the fit does not compute).
-//   Hand-setting those constants is exactly what failed at this strength
-//   level previously.
-//
-//   The penalty is now a sum of linear terms, each with its own tunable
-//   weight in eval_weights[]:
-//
-//     (a) Per-attacker-type weight: for every enemy piece that attacks the
-//         king zone, add that piece type's weight (knight, bishop, rook,
-//         queen). Replaces the old KING_ATTACK_WEIGHT[] table.
-//
-//     (b) Attacker-count bucket: add one weight chosen by how many distinct
-//         pieces attack the zone -- bucket 1, 2, 3, or 4-or-more. Each bucket
-//         is selected by the count, so the fit can make three attackers
-//         cost much more than three times one attacker, recovering the
-//         non-linear "coordination" effect. Crucially the 4+ bucket is a hard
-//         ceiling: there is no way to produce the unbounded penalties that
-//         the old quadratic could (the 1.5 attempt generated thousands of cp
-//         and lost rating). A count of 0 contributes nothing.
-//
-//   A queen is counted as a SINGLE attacker (one piece, one entry in the
-//   count) whose extra danger is expressed by its large per-type weight in
-//   (a). This drops the old "count the queen twice" hack: the queen now has
-//   an explicit, separately tuned weight instead.
-//
-//   Both families are tapered (MG, EG). King safety is a middlegame concern;
-//   rather than an endgame early-return, the EG weights are free to tune
-//   toward ~0 and the phase blend fades the term out. king_safety() applies
-//   that blend itself and returns a side-relative centipawn penalty so the
-//   call sites in evaluate() are unchanged.
-
-// king_zone_attackers: shared counting routine, the single source of truth for
-// both king_safety() (which turns counts into a score) and trace_evaluate()
-// (which turns the same counts into linear coefficients). Keeping one routine
-// guarantees the traced coefficients reproduce the score exactly.
-//
-// Fills counts[KNIGHT..QUEEN] with how many enemy pieces of each type attack
-// the king zone of `us`, and returns the total number of attacking pieces.
-struct KingZoneAttackers {
-    int knight;
-    int bishop;
-    int rook;
-    int queen;
-    int total;  // knight + bishop + rook + queen
-};
-
-static inline KingZoneAttackers king_zone_attackers(const Board& board, Color us) {
-    Color    them      = ~us;
-    Square   king_sq   = board.king_square(us);
-    // King zone = king's square + all adjacent squares. king_attack returns
-    // the up-to-8 adjacent squares; OR in the king's own square.
-    Bitboard king_zone = king_attack(king_sq) | square_bb(king_sq);
-    Bitboard occ       = board.occupancy();
-
-    KingZoneAttackers a{0, 0, 0, 0, 0};
-
-    // Knights: leapers, attack pattern fixed by location, occupancy-independent.
-    Bitboard knights = board.piece_bb(them, KNIGHT);
-    while (knights) {
-        if (knight_attack(pop_lsb(knights)) & king_zone)
-            a.knight++;
-    }
-
-    // Bishops (diagonal sliders).
-    Bitboard bishops = board.piece_bb(them, BISHOP);
-    while (bishops) {
-        if (bishop_attack(pop_lsb(bishops), occ) & king_zone)
-            a.bishop++;
-    }
-
-    // Rooks (straight sliders).
-    Bitboard rooks = board.piece_bb(them, ROOK);
-    while (rooks) {
-        if (rook_attack(pop_lsb(rooks), occ) & king_zone)
-            a.rook++;
-    }
-
-    // Queens: a single attacker, counted once. The queen attacks along both
-    // diagonals and ranks/files, so it reaches the zone if EITHER a bishop-like
-    // or a rook-like ray from its square touches the zone.
-    Bitboard queens = board.piece_bb(them, QUEEN);
-    while (queens) {
-        Square qs = pop_lsb(queens);
-        if ((bishop_attack(qs, occ) | rook_attack(qs, occ)) & king_zone)
-            a.queen++;
-    }
-
-    a.total = a.knight + a.bishop + a.rook + a.queen;
-    return a;
+// Shelter/storm bucket: a rank gap (>=1 in practice) to bucket 0..3 for
+// {1, 2, 3, 4+}. A gap of 0 cannot occur (a pawn never shares the king's
+// square); "no pawn on the file" is passed as SS_DIST_NONE, a gap larger than
+// the board, which also lands in the 4+ bucket.
+static constexpr int SS_DIST_NONE = 99;
+static inline int shelter_storm_bucket(int gap) {
+    if (gap <= 1) return 0;
+    if (gap == 2) return 1;
+    if (gap == 3) return 2;
+    return 3;  // 4 or more, including SS_DIST_NONE
 }
 
-// count_bucket_offset: maps a (>=1) attacker count to its bucket's MG offset
-// within the KING_SAFETY group. Counts of 4 or more share the 4+ bucket.
-// Caller must ensure count >= 1.
+// King-safety count bucket: maps an attacker count (>= 1) to its bucket's MG
+// offset within the KING_SAFETY group. Counts of 4 or more share the 4+
+// bucket. The caller ensures count >= 1 (no attackers, no bucket).
 static inline int count_bucket_offset(int count) {
     switch (count) {
         case 1:  return W_KS_COUNT_1_MG;
@@ -720,416 +636,9 @@ static inline int count_bucket_offset(int count) {
     }
 }
 
-// king_safety: computes one king's safety penalty. Fills `mg_out` and `eg_out`
-// with the RAW (un-blended) middlegame and endgame penalties -- the sums of the
-// tunable weights. The single tapered blend lives in evaluate(), which folds
-// the raw outputs into its accumulators so that evaluate() and
-// score_from_trace() perform the exact same arithmetic.
-//
-// Raw values are negative (penalties); the sign that makes a penalty reduce
-// `us`'s score is applied by the caller (evaluate adds White's and subtracts
-// Black's), matching the rest of the eval's White-relative convention.
-static void king_safety(const Board& board, Color us,
-                        int& mg_out, int& eg_out) {
-    KingZoneAttackers a = king_zone_attackers(board, us);
-
-    mg_out = 0;
-    eg_out = 0;
-
-    // No attackers: no penalty in either phase. (Also the common case, so it
-    // is cheap to short-circuit.)
-    if (a.total == 0) return;
-
-    const int* w = &eval_weights[KING_SAFETY_START];
-
-    int mg = 0, eg = 0;
-
-    // (a) Per-attacker-type weights, one add per attacking piece.
-    mg += a.knight * w[W_KS_ATTACKER_KNIGHT_MG];
-    eg += a.knight * w[W_KS_ATTACKER_KNIGHT_EG];
-    mg += a.bishop * w[W_KS_ATTACKER_BISHOP_MG];
-    eg += a.bishop * w[W_KS_ATTACKER_BISHOP_EG];
-    mg += a.rook   * w[W_KS_ATTACKER_ROOK_MG];
-    eg += a.rook   * w[W_KS_ATTACKER_ROOK_EG];
-    mg += a.queen  * w[W_KS_ATTACKER_QUEEN_MG];
-    eg += a.queen  * w[W_KS_ATTACKER_QUEEN_EG];
-
-    // (b) Attacker-count bucket, a single add chosen by the total count.
-    const int bucket = count_bucket_offset(a.total);
-    mg += w[bucket + 0];
-    eg += w[bucket + 1];
-
-    mg_out = mg;
-    eg_out = eg;
-}
-
-// =============================================================================
-// PIECE TROPISM
-// =============================================================================
-// Rewards having your pieces close to the enemy king -- a positional pressure
-// term complementary to king safety (king safety penalizes the defender for
-// attackers on the king zone; tropism rewards the attacker for proximity).
-//
-// For each of your knights, bishops, rooks and queens, we take the Chebyshev
-// distance to the enemy king and bucket it into {1, 2, 3, 4-or-more}. Each
-// (piece type, bucket) pair has its own tunable (MG, EG) weight. Bucketing
-// keeps the model linear in the weights -- a hard requirement for the fit
-// -- while letting the distance->value relationship be non-linear: the fit
-// can make a queen adjacent to the king worth far more than one three squares
-// out, rather than forcing a straight line. The 4+ bucket lumps together every
-// piece far enough to exert little king pressure.
-//
-// Chebyshev (king-move) distance is the natural "rings around the king" metric
-// for tropism. Note this is deliberately a DIFFERENT metric from the Manhattan
-// distance used in mopup_eval(): mopup models corralling a lone king toward a
-// corner (where Manhattan is the calibrated, validated choice), whereas
-// tropism models concentric king-pressure rings. Same idea (king distance),
-// different geometry, each suited to its purpose.
-
-// Chebyshev distance between two squares: max(|file diff|, |rank diff|), i.e.
-// the number of king moves between them. Range 0..7.
-static inline int chebyshev_distance(Square a, Square b) {
-    return std::max(std::abs(file_of(a) - file_of(b)),
-                    std::abs(rank_of(a) - rank_of(b)));
-}
-
-// tropism_bucket: maps a Chebyshev distance (>=1 in practice; a piece is never
-// on the enemy king's square) to its bucket index 0..3 for distances
-// {1, 2, 3, 4+}. Distance 0 would also map to bucket 0 but cannot occur.
-static inline int tropism_bucket(int dist) {
-    if (dist <= 1) return 0;
-    if (dist == 2) return 1;
-    if (dist == 3) return 2;
-    return 3;  // 4 or more
-}
-
-// tropism_counts: shared counting routine, the single source of truth for both
-// tropism() (which turns counts into a score) and trace_evaluate() (which turns
-// the same counts into linear coefficients). For the side `us`, fills a 4x4
-// matrix counts[piece_index][bucket] where piece_index is 0..3 for
-// {knight, bishop, rook, queen}, counting how many of that piece type sit at
-// each Chebyshev-distance bucket from the enemy king.
-struct TropismCounts {
-    int c[4][4];  // [piece: N,B,R,Q][bucket: d1,d2,d3,d4+]
-};
-
-static inline TropismCounts tropism_counts(const Board& board, Color us) {
-    TropismCounts tc{};  // zero-initialised
-    Color  them      = ~us;
-    Square ksq       = board.king_square(them);
-
-    const PieceType types[4] = { KNIGHT, BISHOP, ROOK, QUEEN };
-    for (int pi = 0; pi < 4; pi++) {
-        Bitboard bb = board.piece_bb(us, types[pi]);
-        while (bb) {
-            Square s = pop_lsb(bb);
-            tc.c[pi][tropism_bucket(chebyshev_distance(s, ksq))]++;
-        }
-    }
-    return tc;
-}
-
-// tropism: computes one side's tropism bonus. Fills raw (un-blended) MG and EG
-// sums. The single tapered blend lives in evaluate(), which folds the raw
-// outputs into its accumulators. The sign that makes this a bonus for
-// `us` is applied by the caller (evaluate adds White's, subtracts Black's).
-static void tropism(const Board& board, Color us,
-                    int& mg_out, int& eg_out) {
-    TropismCounts tc = tropism_counts(board, us);
-    const int* w = &eval_weights[TROPISM_START];
-
-    int mg = 0, eg = 0;
-    // Each piece type occupies 8 consecutive weights (4 buckets x 2 phases).
-    for (int pi = 0; pi < 4; pi++) {
-        const int base = pi * 8;
-        for (int b = 0; b < 4; b++) {
-            const int n = tc.c[pi][b];
-            if (!n) continue;
-            mg += n * w[base + b * 2 + 0];
-            eg += n * w[base + b * 2 + 1];
-        }
-    }
-
-    mg_out = mg;
-    eg_out = eg;
-}
-
-// =============================================================================
-// PAWN SHELTER / STORM
-// =============================================================================
-// Scores the pawns in front of each king. Two complementary phenomena:
-//
-//   SHELTER: friendly pawns shield the king. For each of the three files
-//     around the king (king file + two adjacent), the friendly pawn NEAREST
-//     the king is the shelter for that file; the closer it is, the safer.
-//
-//   STORM: enemy pawns advancing on the king are a threat. For the same three
-//     files, the enemy pawn MOST ADVANCED toward our king leads the storm; the
-//     closer it is, the more dangerous.
-//
-// Distance is the rank gap between the relevant pawn and the king, bucketed
-// {1, 2, 3, 4+} -- the same linear-in-weights bucketing used by tropism, so
-// the fit can give each ring its own value. The king's own file is scored
-// with its own weights; the two adjacent files share a second set (the king
-// file is the more critical, but distinguishing both adjacent files
-// separately would only add weights for little signal).
-//
-// A file with NO friendly pawn maps SHELTER to the 4+ bucket (an open file in
-// front of the king is the worst shelter -- a pawn "infinitely far"). A file
-// with no enemy pawn contributes no STORM term. Files off the board edge
-// (king on the a- or h-file) are simply skipped.
-//
-// This term coexists with king_safety() (piece attackers on the king zone)
-// and tropism (our pieces' proximity to their king); shelter/storm is the
-// pawn-structure component of king safety, and the three are independent.
-
-// shelter_storm_bucket: rank gap (>=1 in practice) to bucket 0..3 for
-// {1, 2, 3, 4+}. A gap of 0 cannot occur (a pawn never shares the king's
-// square); callers pass SS_DIST_NONE for "no pawn", which also lands in 4+.
-static constexpr int SS_DIST_NONE = 99;
-static inline int shelter_storm_bucket(int gap) {
-    if (gap <= 1) return 0;
-    if (gap == 2) return 1;
-    if (gap == 3) return 2;
-    return 3;  // 4 or more, including SS_DIST_NONE
-}
-
-// Counts, the single source of truth shared by shelter_storm() and
-// trace_evaluate(). For side `us`, fills two 2x4 matrices:
-//   shelter[cat][bucket] -- friendly-pawn shelter, cat 0 = king file, 1 = adj
-//   storm[cat][bucket]   -- enemy-pawn storm, same categories
-// Each cell is a count of files (0..2) contributing that (category, bucket).
-struct ShelterStormCounts {
-    int shelter[2][4];  // [cat: kfile, adj][bucket: d1,d2,d3,d4+]
-    int storm[2][4];
-};
-
-static inline ShelterStormCounts shelter_storm_counts(const Board& board, Color us) {
-    ShelterStormCounts sc{};  // zero-initialised
-    Color  them   = ~us;
-    Square ksq    = board.king_square(us);
-    int    kfile  = file_of(ksq);
-    int    krank  = rank_of(ksq);
-
-    Bitboard our_pawns   = board.piece_bb(us,   PAWN);
-    Bitboard their_pawns = board.piece_bb(them, PAWN);
-
-    // Walk the king's file and the two adjacent files.
-    for (int df = -1; df <= 1; df++) {
-        int f = kfile + df;
-        if (f < 0 || f > 7) continue;             // off the board edge
-        int cat = (df == 0) ? 0 : 1;              // 0 = king file, 1 = adjacent
-
-        // Mask of file f (same as file_bb(), inlined here because file_bb is
-        // defined later in this translation unit, below pawn_structure).
-        Bitboard file_mask = FILE_A_BB << f;
-
-        // SHELTER: friendly pawn nearest the king on this file, measured by the
-        // smallest rank gap. Taking the minimum |rank - krank| handles both
-        // colours symmetrically. No friendly pawn -> SS_DIST_NONE -> 4+ bucket.
-        Bitboard own_on_file = our_pawns & file_mask;
-        int shelter_gap = SS_DIST_NONE;
-        while (own_on_file) {
-            Square s = pop_lsb(own_on_file);
-            int gap = std::abs(rank_of(s) - krank);
-            if (gap < shelter_gap) shelter_gap = gap;
-        }
-        sc.shelter[cat][shelter_storm_bucket(shelter_gap)]++;
-
-        // STORM: enemy pawn most advanced toward our king on this file, i.e.
-        // the enemy pawn with the smallest rank gap to the king. No enemy pawn
-        // on this file -> no storm term.
-        Bitboard enemy_on_file = their_pawns & file_mask;
-        int storm_gap = SS_DIST_NONE;
-        while (enemy_on_file) {
-            Square s = pop_lsb(enemy_on_file);
-            int gap = std::abs(rank_of(s) - krank);
-            if (gap < storm_gap) storm_gap = gap;
-        }
-        if (storm_gap != SS_DIST_NONE) {
-            sc.storm[cat][shelter_storm_bucket(storm_gap)]++;
-        }
-    }
-    return sc;
-}
-
-// shelter_storm: one side's shelter/storm score. Fills raw (un-blended) MG and
-// EG. The single tapered blend lives in evaluate(), which folds the raw
-// outputs into its accumulators. Sign is applied by the caller
-// (evaluate adds White's, subtracts Black's).
-static void shelter_storm(const Board& board, Color us,
-                          int& mg_out, int& eg_out) {
-    ShelterStormCounts sc = shelter_storm_counts(board, us);
-    const int* w = &eval_weights[SHELTER_STORM_START];
-
-    int mg = 0, eg = 0;
-
-    // SHELTER: king-file weights at W_SS_SHELTER_KFILE_D1_MG (0), adjacent at (8).
-    for (int cat = 0; cat < 2; cat++) {
-        const int base = (cat == 0) ? W_SS_SHELTER_KFILE_D1_MG
-                                     : W_SS_SHELTER_AFILE_D1_MG;
-        for (int b = 0; b < 4; b++) {
-            const int n = sc.shelter[cat][b];
-            if (!n) continue;
-            mg += n * w[base + b * 2 + 0];
-            eg += n * w[base + b * 2 + 1];
-        }
-    }
-    // STORM: king-file at W_SS_STORM_KFILE_D1_MG (16), adjacent at (24).
-    for (int cat = 0; cat < 2; cat++) {
-        const int base = (cat == 0) ? W_SS_STORM_KFILE_D1_MG
-                                     : W_SS_STORM_AFILE_D1_MG;
-        for (int b = 0; b < 4; b++) {
-            const int n = sc.storm[cat][b];
-            if (!n) continue;
-            mg += n * w[base + b * 2 + 0];
-            eg += n * w[base + b * 2 + 1];
-        }
-    }
-
-    mg_out = mg;
-    eg_out = eg;
-}
-
-// =============================================================================
-// KING SAFETY v2: OPEN FILES + SAFE CHECKS
-// =============================================================================
-// Two further king-safety families, complementary to king_safety() (piece
-// attackers in the king zone) and shelter/storm (pawns in front of the king):
-//
-//   OPEN FILES: a fully-open file (no pawns) or a semi-open file (no friendly
-//     pawns) running through the king's file or an adjacent file lets enemy
-//     rooks/queens attack the king. Each of the three files is classified
-//     open / semi-open / closed; closed scores nothing. The king's file has
-//     its own weights, the two adjacent files share a set.
-//
-//   SAFE CHECKS: a square from which an enemy piece could give check WITHOUT
-//     being captured -- a checking square the enemy actually attacks that the
-//     defender does NOT cover. The defender's full attack map decides safety.
-//     One penalty per checking piece type; a safe queen check is gravest.
-//
-// Like the other king-safety terms these are penalties, summed raw and folded
-// into evaluate()'s single blend. king_safety_v2_counts() is the shared source
-// of truth for both king_safety_v2() and trace_evaluate().
-
-struct KingSafetyV2Counts {
-    int open_king;     // 1 if king's file is fully open, else 0
-    int open_adj;      // number of adjacent files (0..2) fully open
-    int semi_king;     // 1 if king's file is semi-open (no friendly pawn)
-    int semi_adj;      // number of adjacent files (0..2) semi-open
-    int safe_n;        // 1 if a safe knight check exists
-    int safe_b;        // 1 if a safe bishop check exists
-    int safe_r;        // 1 if a safe rook check exists
-    int safe_q;        // 1 if a safe queen check exists
-};
-
-static inline KingSafetyV2Counts king_safety_v2_counts(const Board& board, Color us) {
-    KingSafetyV2Counts c{};  // zero-initialised
-    Color    them    = ~us;
-    Square   king_sq = board.king_square(us);
-    int      kfile   = file_of(king_sq);
-    Bitboard occ     = board.occupancy();
-
-    Bitboard our_pawns   = board.piece_bb(us,   PAWN);
-    Bitboard their_pawns = board.piece_bb(them, PAWN);
-
-    // ---- Open / semi-open files on the king's file and the two adjacent ----
-    for (int df = -1; df <= 1; df++) {
-        int f = kfile + df;
-        if (f < 0 || f > 7) continue;
-        Bitboard fmask = FILE_A_BB << f;
-        bool no_friendly = !(our_pawns   & fmask);
-        bool no_enemy    = !(their_pawns & fmask);
-        if (no_friendly && no_enemy) {
-            // Fully open.
-            if (df == 0) c.open_king = 1; else c.open_adj++;
-        } else if (no_friendly) {
-            // Semi-open (no friendly pawn, but an enemy pawn present).
-            if (df == 0) c.semi_king = 1; else c.semi_adj++;
-        }
-        // else: a friendly pawn is on the file -> closed -> no term.
-    }
-
-    // ---- Safe checks: checking squares the enemy attacks and the defender
-    // does not. The defender's attack map covers "defended" squares; a checking
-    // square not in that map and not occupied by a friendly (enemy-of-king)
-    // piece is a safe check. Empty or enemy-occupied checking squares both
-    // count as long as the enemy piece can move there to give check.
-    Bitboard defended   = board.attacked_by(us);     // squares the king's side covers
-    Bitboard them_occ   = board.all_pieces(them);    // enemy cannot land on its own pieces
-    Bitboard safe       = ~defended & ~them_occ;      // squares enemy can use without recapture
-
-    // Checking-square templates from the king's square (where a piece must be
-    // to check this king), intersected with the enemy pieces' actual reach.
-    Bitboard knight_check_sq = knight_attack(king_sq);
-    Bitboard bishop_check_sq = bishop_attack(king_sq, occ);
-    Bitboard rook_check_sq   = rook_attack(king_sq, occ);
-
-    // Enemy reach by type (where each enemy piece type can move to).
-    Bitboard enemy_knight_reach = 0;
-    Bitboard kn = board.piece_bb(them, KNIGHT);
-    while (kn) enemy_knight_reach |= knight_attack(pop_lsb(kn));
-
-    Bitboard enemy_bishop_reach = 0;
-    Bitboard bi = board.piece_bb(them, BISHOP);
-    while (bi) enemy_bishop_reach |= bishop_attack(pop_lsb(bi), occ);
-
-    Bitboard enemy_rook_reach = 0;
-    Bitboard ro = board.piece_bb(them, ROOK);
-    while (ro) enemy_rook_reach |= rook_attack(pop_lsb(ro), occ);
-
-    Bitboard enemy_queen_reach = 0;
-    Bitboard qu = board.piece_bb(them, QUEEN);
-    while (qu) {
-        Square qs = pop_lsb(qu);
-        enemy_queen_reach |= bishop_attack(qs, occ) | rook_attack(qs, occ);
-    }
-
-    // A safe check of a given type exists if any checking square for that type
-    // is both reachable by an enemy piece of that type and safe.
-    if (knight_check_sq & enemy_knight_reach & safe) c.safe_n = 1;
-    if (bishop_check_sq & enemy_bishop_reach & safe) c.safe_b = 1;
-    if (rook_check_sq   & enemy_rook_reach   & safe) c.safe_r = 1;
-    if ((bishop_check_sq | rook_check_sq) & enemy_queen_reach & safe) c.safe_q = 1;
-
-    return c;
-}
-
-// king_safety_v2: one king's open-file + safe-check penalty. Fills raw MG/EG;
-// the single tapered blend lives in evaluate(). Sign applied by the caller.
-static void king_safety_v2(const Board& board, Color us,
-                           int& mg_out, int& eg_out) {
-    KingSafetyV2Counts c = king_safety_v2_counts(board, us);
-    const int* w = &eval_weights[KING_SAFETY_V2_START];
-
-    int mg = 0, eg = 0;
-
-    // Open files.
-    mg += c.open_king * w[W_KSV2_OPENFILE_KING_MG];
-    eg += c.open_king * w[W_KSV2_OPENFILE_KING_EG];
-    mg += c.open_adj  * w[W_KSV2_OPENFILE_ADJ_MG];
-    eg += c.open_adj  * w[W_KSV2_OPENFILE_ADJ_EG];
-    mg += c.semi_king * w[W_KSV2_SEMIFILE_KING_MG];
-    eg += c.semi_king * w[W_KSV2_SEMIFILE_KING_EG];
-    mg += c.semi_adj  * w[W_KSV2_SEMIFILE_ADJ_MG];
-    eg += c.semi_adj  * w[W_KSV2_SEMIFILE_ADJ_EG];
-
-    // Safe checks.
-    mg += c.safe_n * w[W_KSV2_SAFECHECK_N_MG];
-    eg += c.safe_n * w[W_KSV2_SAFECHECK_N_EG];
-    mg += c.safe_b * w[W_KSV2_SAFECHECK_B_MG];
-    eg += c.safe_b * w[W_KSV2_SAFECHECK_B_EG];
-    mg += c.safe_r * w[W_KSV2_SAFECHECK_R_MG];
-    eg += c.safe_r * w[W_KSV2_SAFECHECK_R_EG];
-    mg += c.safe_q * w[W_KSV2_SAFECHECK_Q_MG];
-    eg += c.safe_q * w[W_KSV2_SAFECHECK_Q_EG];
-
-    mg_out = mg;
-    eg_out = eg;
-}
-
-// Flood-fill a bitboard toward each promotion edge. Used by passed-pawn
-// detection in the positional batch (same as the lambdas in pawn_structure).
+// Flood-fill a bitboard toward each promotion edge. Doubling each shift
+// (8 -> 16 -> 32) covers the full board height in three OR-shift steps,
+// since 8 + 16 + 32 = 56 = 7 rank shifts at most.
 static inline Bitboard fill_north_bb(Bitboard b) {
     b |= b << 8; b |= b << 16; b |= b << 32;
     return b;
@@ -1139,9 +648,13 @@ static inline Bitboard fill_south_bb(Bitboard b) {
     return b;
 }
 
-// Is the pawn on `sq` (belonging to `us`) passed? Same flood-fill test as
-// pawn_structure(): no enemy pawn on its front file or the adjacent files
-// ahead of it. No per-rank loops.
+// Is the pawn on `sq` (belonging to `us`) passed? A pawn is passed when no
+// enemy pawn can block or capture it on its way to promotion: the union of
+// its front file from the stop square forward and the two adjacent files
+// from the stop square forward holds no enemy pawn. The union is built by
+// flooding the stop square and the pawn's two diagonal attack squares to the
+// promotion edge -- no per-rank loops. The one definition of "passed", used
+// by the pawn structure and by the passed-pawn refinements alike.
 static inline bool is_passed_pawn(Square sq, Color us, Bitboard their_pawns) {
     Bitboard front, attack_forward;
     Square stop = (us == WHITE) ? Square(sq + 8) : Square(sq - 8);
@@ -1155,9 +668,14 @@ static inline bool is_passed_pawn(Square sq, Color us, Bitboard their_pawns) {
     return !(their_pawns & (front | attack_forward));
 }
 
-// Adjacent files mask (file f-1 and f+1). Shared by pawn structure and the
-// positional batch (bishop outpost). Defined here so positional2_counts can
-// use it.
+// All squares of file f (0 = a-file .. 7 = h-file).
+static inline Bitboard file_bb(int f) {
+    return FILE_A_BB << f;
+}
+
+// The files adjacent to file f (f-1 and f+1, whichever exist), not f itself.
+// A pawn is isolated when (our pawns & adjacent_files_bb(f)) is empty; the
+// outposts use it to find the enemy pawns that could ever attack a square.
 static inline Bitboard adjacent_files_bb(int f) {
     Bitboard adj = 0;
     if (f > 0) adj |= FILE_A_BB << (f - 1);
@@ -1165,301 +683,38 @@ static inline Bitboard adjacent_files_bb(int f) {
     return adj;
 }
 
-// =============================================================================
-// POSITIONAL BATCH (1.6): built up one feature at a time
-// =============================================================================
-// Features are added incrementally; each is validated by self-play before the
-// next is included. positional2_counts() is the shared source of truth for
-// positional2() and trace_evaluate(). Holds tempo, bishop outpost (reachable
-// and supported), and passed-pawn refinement (king proximity, blockade by an
-// enemy minor/major, free path, and pawn protection).
-
-struct Positional2Counts {
-    int tempo;           // +1 white to move, -1 black to move (side-to-move)
-    int boutpost_reach;  // bishops on a safe advanced square, unsupported (W-B)
-    int boutpost_supp;   // bishops on a safe advanced square, pawn-supported (W-B)
-    int passer_own_kdist;    // sum over our passers of own-king Chebyshev dist (W-B)
-    int passer_enemy_kdist;  // sum over our passers of enemy-king Chebyshev dist (W-B)
-    int passer_blocked_minor; // our passers blocked by an enemy minor (W-B)
-    int passer_blocked_major; // our passers blocked by an enemy major (W-B)
-    int passer_free_path;     // our passers with a clear path to promotion (W-B)
-    int passer_protected;     // our passers defended by a friendly pawn (W-B)
-};
-
-static inline Positional2Counts positional2_counts(const Board& board, Color stm) {
-    Positional2Counts c{};
-    c.tempo = (stm == WHITE) ? +1 : -1;
-
-    Bitboard white_pawns = board.piece_bb(WHITE, PAWN);
-    Bitboard black_pawns = board.piece_bb(BLACK, PAWN);
-
-    for (int ci = WHITE; ci <= BLACK; ci++) {
-        Color us  = Color(ci);
-        int   s   = (us == WHITE) ? +1 : -1;
-        Bitboard our_pawns = (us == WHITE) ? white_pawns : black_pawns;
-
-        // ---- Bishop outpost: identical geometry to the knight outpost. A
-        // bishop on relative ranks 4-6, on a square no enemy pawn can attack
-        // now or in the future (no enemy pawn on an adjacent file ahead of it),
-        // gets a bonus; more if a friendly pawn supports the square.
-        Bitboard bishops = board.piece_bb(us, BISHOP);
-        while (bishops) {
-            Square sq = pop_lsb(bishops);
-            int rel_rank = (us == WHITE) ? rank_of(sq) : 7 - rank_of(sq);
-            if (rel_rank < 3 || rel_rank > 5) continue;
-            int f = file_of(sq);
-            Bitboard adj = adjacent_files_bb(f);
-            Bitboard enemy_pawns_adj = (us == WHITE) ? (black_pawns & adj) : (white_pawns & adj);
-            // Enemy pawns strictly ahead (from their perspective) can attack
-            // the square; pawns behind/beside cannot. Mask by shifts (no loop).
-            Bitboard forward_mask;
-            if (us == WHITE) {
-                int r = rank_of(sq);
-                forward_mask = (r >= 7) ? 0ULL : ~((1ULL << (8 * (r + 1))) - 1);
-            } else {
-                forward_mask = ((1ULL << (8 * rank_of(sq))) - 1);
-            }
-            if (enemy_pawns_adj & forward_mask) continue;  // not safe
-            // Supported if a friendly pawn defends the square (same trick as
-            // the knight outpost: pawn_attack(~us, sq) gives the squares a
-            // friendly pawn would defend from).
-            Bitboard support_mask = pawn_attack(~us, sq);
-            if (our_pawns & support_mask) c.boutpost_supp += s;
-            else                          c.boutpost_reach += s;
-        }
-
-        // ---- Passed-pawn king proximity + refinements. For each of our
-        // passed pawns: king distances (own penalized, enemy rewarded, tapered
-        // to the endgame), blockade (enemy piece on the stop square), free path
-        // (all squares ahead empty), and protection (defended by a friendly
-        // pawn). All masks/fills, no per-square loops.
-        Bitboard their_pawns = (us == WHITE) ? black_pawns : white_pawns;
-        Square our_king   = board.king_square(us);
-        Square their_king = board.king_square(~us);
-        Bitboard enemy_minors = board.piece_bb(~us, KNIGHT) | board.piece_bb(~us, BISHOP);
-        Bitboard enemy_majors = board.piece_bb(~us, ROOK)   | board.piece_bb(~us, QUEEN);
-        Bitboard occ = board.occupancy();
-        Bitboard pawns = our_pawns;
-        while (pawns) {
-            Square psq = pop_lsb(pawns);
-            if (!is_passed_pawn(psq, us, their_pawns)) continue;
-            c.passer_own_kdist   += s * chebyshev_distance(our_king, psq);
-            c.passer_enemy_kdist += s * chebyshev_distance(their_king, psq);
-
-            // Front span: all squares ahead of the pawn up to (and including)
-            // the promotion square.
-            Square stop = (us == WHITE) ? Square(psq + 8) : Square(psq - 8);
-            Bitboard front_span = (us == WHITE) ? fill_north_bb(square_bb(stop))
-                                                : fill_south_bb(square_bb(stop));
-            // Blockade: enemy piece directly on the stop square.
-            Bitboard stop_bb = square_bb(stop);
-            if      (stop_bb & enemy_minors) c.passer_blocked_minor += s;
-            else if (stop_bb & enemy_majors) c.passer_blocked_major += s;
-            // Free path: nothing (either colour) on the whole front span.
-            if (!(front_span & occ)) c.passer_free_path += s;
-            // Protected: a friendly pawn defends the passer's square.
-            if (pawn_attack(~us, psq) & our_pawns) c.passer_protected += s;
-        }
-    }
-    return c;
+// Squares strictly ahead of `sq` from the point of view of side `us`: every
+// rank above it for White, every rank below it for Black. Only enemy pawns
+// there can ever attack `sq`, since pawns capture diagonally forward -- an
+// enemy pawn behind or beside the square has already passed it. Used by the
+// knight and bishop outposts.
+//
+//   White: ranks STRICTLY > rank_of(sq). For a square on rank 8 (rank_of = 7)
+//     the shift would be 1ULL << 64, undefined behaviour, so the mask is an
+//     explicit 0 there (no rank lies above rank 8). Knights do reach rank 8
+//     in endgames, so the guard is real, not theoretical.
+//   Black: ranks STRICTLY < rank_of(sq). On rank 1 (rank_of = 0) the shift is
+//     0 and the mask is 0 -- no guard needed.
+static inline Bitboard forward_ranks_bb(Square sq, Color us) {
+    const int r = rank_of(sq);
+    if (us == WHITE)
+        return (r >= 7) ? 0ULL : ~((1ULL << (8 * (r + 1))) - 1);
+    return (1ULL << (8 * r)) - 1;
 }
 
 // =============================================================================
-// THREAT EVALUATION (1.7)
+// INSUFFICIENT MATERIAL, ENDGAME SCALING AND MOPUP
 // =============================================================================
-// What is attacked, and by what. Broken down by attacker type and victim
-// class rather than collapsed into one generic term, because the families
-// mean different things: a pawn hitting a knight usually wins material or a
-// tempo outright, a rook hitting a queen mostly gains time, and a piece that
-// is attacked and undefended is a different problem from one merely attacked.
-// Counted from White's perspective as (white - black), like every other
-// counts helper here.
-//
-// The attack maps this needs are the ones the mobility sweep already
-// generates, so the maps are accumulated THERE -- once in positional_eval()
-// and once in the parallel walk inside trace_evaluate() -- and handed to the
-// shared counting function below. A standalone second sweep was measured
-// first and cost about 10% NPS; folding into the existing sweep keeps the
-// same six terms for a fraction of that. Only the `|=` accumulation lines
-// are duplicated across the two paths (exactly as the mobility counts
-// themselves already are); every decision about which bitboard intersects
-// which lives here, in one place, and the "trace" command's fidelity check
-// verifies the two paths still agree.
-struct ThreatCounts {
-    int pawn_on_minor;   // enemy minors attacked by our pawns          (W-B)
-    int pawn_on_major;   // enemy majors attacked by our pawns          (W-B)
-    int minor_on_major;  // enemy majors attacked by our minors         (W-B)
-    int rook_on_queen;   // enemy queens attacked by our rooks          (W-B)
-    int hanging;         // enemy pieces we attack that are undefended  (W-B)
-    int pawn_push;       // safe pawn pushes that would create a threat (W-B)
-};
-
-// Indexed [WHITE] / [BLACK]. pawn_atk / minor_atk / rook_atk are the unions
-// of that side's pawn, minor (knight+bishop) and rook attack sets; all_atk
-// is everything that side attacks, kings and queens included.
-static inline void threat_counts_from_maps(const Board& board,
-                                           const Bitboard pawn_atk[2],
-                                           const Bitboard minor_atk[2],
-                                           const Bitboard rook_atk[2],
-                                           const Bitboard all_atk[2],
-                                           ThreatCounts& c) {
-    const Bitboard occ = board.occupancy();
-
-    // Per-colour piece sets, built once instead of once per loop iteration:
-    // the loop below needs both sides' sets, so computing them inside would
-    // do the same work twice.
-    Bitboard pawns[2], queens[2], minors[2], majors[2], loose[2];
-    for (int ci = WHITE; ci <= BLACK; ci++) {
-        Color cc  = Color(ci);
-        pawns[ci]  = board.piece_bb(cc, PAWN);
-        queens[ci] = board.piece_bb(cc, QUEEN);
-        minors[ci] = board.piece_bb(cc, KNIGHT) | board.piece_bb(cc, BISHOP);
-        majors[ci] = board.piece_bb(cc, ROOK)   | queens[ci];
-        // Material that can actually hang: no pawns (too cheap to matter as
-        // a threat target here) and no king (an attacked king is check).
-        loose[ci]  = minors[ci] | majors[ci];
-    }
-
-    for (int ci = WHITE; ci <= BLACK; ci++) {
-        Color us   = Color(ci);
-        int   s    = (us == WHITE) ? +1 : -1;
-        int   ti   = ci ^ 1;   // the other side's index
-
-        Bitboard enemy_minors = minors[ti];
-        Bitboard enemy_majors = majors[ti];
-        Bitboard enemy_queens = queens[ti];
-
-        c.pawn_on_minor  += s * popcount(pawn_atk[ci]  & enemy_minors);
-        c.pawn_on_major  += s * popcount(pawn_atk[ci]  & enemy_majors);
-        c.minor_on_major += s * popcount(minor_atk[ci] & enemy_majors);
-        c.rook_on_queen  += s * popcount(rook_atk[ci]  & enemy_queens);
-
-        // Hanging: enemy minors and majors we attack and they do not defend.
-        // Pawns and the king are out by construction of loose[] above.
-        c.hanging += s * popcount(loose[ti] & all_atk[ci] & ~all_atk[ti]);
-
-        // Pawn pushes that would create a threat: advance one square to an
-        // empty square no enemy pawn attacks, and count the enemy pieces the
-        // pawn would attack from there.
-        Bitboard pushes = (us == WHITE) ? shift_north(pawns[ci])
-                                        : shift_south(pawns[ci]);
-        pushes &= ~occ;
-        pushes &= ~pawn_atk[ti];
-        Bitboard push_threats = pawn_attacks_bb(us, pushes)
-                              & (enemy_minors | enemy_majors);
-        c.pawn_push += s * popcount(push_threats);
-    }
-}
-
-static void threats_from_counts(const ThreatCounts& c,
-                                int& mg_out, int& eg_out) {
-    const int* w = &eval_weights[THREAT_START];
-    int mg = 0, eg = 0;
-    mg += c.pawn_on_minor  * w[W_THREAT_PAWN_ON_MINOR_MG];
-    eg += c.pawn_on_minor  * w[W_THREAT_PAWN_ON_MINOR_EG];
-    mg += c.pawn_on_major  * w[W_THREAT_PAWN_ON_MAJOR_MG];
-    eg += c.pawn_on_major  * w[W_THREAT_PAWN_ON_MAJOR_EG];
-    mg += c.minor_on_major * w[W_THREAT_MINOR_ON_MAJOR_MG];
-    eg += c.minor_on_major * w[W_THREAT_MINOR_ON_MAJOR_EG];
-    mg += c.rook_on_queen  * w[W_THREAT_ROOK_ON_QUEEN_MG];
-    eg += c.rook_on_queen  * w[W_THREAT_ROOK_ON_QUEEN_EG];
-    mg += c.hanging        * w[W_THREAT_HANGING_MG];
-    eg += c.hanging        * w[W_THREAT_HANGING_EG];
-    mg += c.pawn_push      * w[W_THREAT_PAWN_PUSH_MG];
-    eg += c.pawn_push      * w[W_THREAT_PAWN_PUSH_EG];
-    mg_out = mg;
-    eg_out = eg;
-}
-
-static void positional2(const Board& board, Color stm,
-                        int& mg_out, int& eg_out) {
-    Positional2Counts c = positional2_counts(board, stm);
-    const int* w = &eval_weights[POSITIONAL2_START];
-    int mg = 0, eg = 0;
-    mg += c.tempo          * w[W_POS2_TEMPO_MG];
-    eg += c.tempo          * w[W_POS2_TEMPO_EG];
-    mg += c.boutpost_reach * w[W_POS2_BOUTPOST_REACH_MG];
-    eg += c.boutpost_reach * w[W_POS2_BOUTPOST_REACH_EG];
-    mg += c.boutpost_supp  * w[W_POS2_BOUTPOST_SUPP_MG];
-    eg += c.boutpost_supp  * w[W_POS2_BOUTPOST_SUPP_EG];
-    mg += c.passer_own_kdist    * w[W_POS2_PASSER_OWN_KDIST_MG];
-    eg += c.passer_own_kdist    * w[W_POS2_PASSER_OWN_KDIST_EG];
-    mg += c.passer_enemy_kdist  * w[W_POS2_PASSER_ENEMY_KDIST_MG];
-    eg += c.passer_enemy_kdist  * w[W_POS2_PASSER_ENEMY_KDIST_EG];
-    mg += c.passer_blocked_minor * w[W_POS2_PASSER_BLOCKED_MINOR_MG];
-    eg += c.passer_blocked_minor * w[W_POS2_PASSER_BLOCKED_MINOR_EG];
-    mg += c.passer_blocked_major * w[W_POS2_PASSER_BLOCKED_MAJOR_MG];
-    eg += c.passer_blocked_major * w[W_POS2_PASSER_BLOCKED_MAJOR_EG];
-    mg += c.passer_free_path     * w[W_POS2_PASSER_FREE_PATH_MG];
-    eg += c.passer_free_path     * w[W_POS2_PASSER_FREE_PATH_EG];
-    mg += c.passer_protected     * w[W_POS2_PASSER_PROTECTED_MG];
-    eg += c.passer_protected     * w[W_POS2_PASSER_PROTECTED_EG];
-    mg_out = mg;
-    eg_out = eg;
-}
-
-// =============================================================================
-// MOPUP EVALUATION
-// =============================================================================
-// In pawnless endings with a decisive material advantage, the PST king tables
-// alone are insufficient to guide conversion -- the engine may wander without
-// making progress. Mopup adds a bonus for two things:
-//
-//   1. Corner distance of the losing king: how far the weak king is from the
-//      center. We want to maximize this -- a king in the corner has fewer
-//      escape squares and is easier to checkmate.
-//      Range: 0 (in the central 2x2 region) to 6 (corner). Computed as the
-//      Manhattan distance from the d-e file range x ranks 4-5.
-//
-//   2. King proximity: the Manhattan distance between the two kings.
-//      We want to minimize this, so we reward (14 - distance).
-//      Range: 0..14. A score of 14 means the kings are adjacent.
-//
-// The bonus is added to the winning side's score from White's perspective,
-// then returned as a signed value (positive if White is winning, negative
-// if Black is winning) to be added directly to the main eval score.
-//
-// Activation conditions:
-//   - No pawns remain on the board.
-//   - The raw material+PST advantage exceeds MOPUP_THRESHOLD (300cp).
-//     Below this threshold the position may be drawn -- mopup would
-//     cause the engine to chase the opponent's king in a drawn endgame.
-//
-// This function is only called when both conditions are already verified
-// by evaluate(). It does not re-check them internally.
-
-// Returns the Manhattan distance from the central 2x2 region of the board.
-// The central region in 0-based indices is files 3..4 (d and e) and ranks
-// 3..4 (the 4th and 5th ranks in 1-based chess notation). A square inside
-// that region returns 0; the farther it is, the larger the result, up to 6
-// for the four corners.
-static int center_distance(Square sq) {
-    int file = file_of(sq);
-    int rank = rank_of(sq);
-    // For each axis, take the distance to the nearest central coordinate
-    // (file 3 or 4 horizontally, rank 3 or 4 vertically). max(3-x, x-4) is
-    // non-negative when x is outside [3,4] and may be negative when x is
-    // inside; the std::max(_, 0) below clamps that to 0.
-    int fd = std::max(3 - file, file - 4);
-    int rd = std::max(3 - rank, rank - 4);
-    return std::max(fd, 0) + std::max(rd, 0);
-}
-
-// Returns the Manhattan distance between two squares (sum of file and rank
-// differences). Used as a king-to-king distance proxy in mopup.
-static int king_distance(Square a, Square b) {
-    return std::abs(file_of(a) - file_of(b))
-         + std::abs(rank_of(a) - rank_of(b));
-}
 
 // True when `side` has no way to force checkmate against a lone king, no
 // matter how the game goes: bare king, king and one minor, king and two
 // knights, or king and two bishops that share a square colour. Opposite-
 // coloured bishops DO mate, so they are excluded.
 //
-// One definition, three consumers: the mopup guard below, the endgame
-// scaling that follows it, and the explanatory branch in evaluate_verbose().
-// Those used to carry three copies of the same conditions.
+// The one definition of insufficient mating material, with two consumers,
+// both in the evaluation walk: the mopup decision (no corner-chasing when the
+// stronger side cannot mate) and the endgame scaling below. The breakdown
+// of the "eval" command reports the walk's decision instead of re-deriving it.
 static bool cannot_force_mate(const Board& board, Color side) {
     if (board.piece_bb(side, PAWN) || board.piece_bb(side, ROOK)
         || board.piece_bb(side, QUEEN))
@@ -1483,20 +738,20 @@ static bool cannot_force_mate(const Board& board, Color side) {
     return false;                        // KBN, KRK, KQK, three minors, ...
 }
 
-// =============================================================================
-// ENDGAME SCALING
-// =============================================================================
-// Material signatures the engine should not treat at face value. Facon knows
-// how to stop CHASING in a drawn pawnless ending (the mopup guard below
-// returns no bonus there), but until now it still scored KB vs K at the full
-// value of the bishop -- about +330 -- so it believed it was winning a dead
-// draw, and would decline repetitions it should have taken.
+// -----------------------------------------------------------------------------
+// Endgame scaling
+// -----------------------------------------------------------------------------
+// Material signatures the engine should not treat at face value. The mopup
+// decision stops the CHASING in a drawn pawnless ending, but without a scale
+// the evaluation still scored KB vs K at the full value of the bishop --
+// about +330 -- so the engine believed it was winning a dead draw, and would
+// decline repetitions it should have taken.
 //
 // The fix is a multiplicative scale on the final score, never a clamp. See
 // the SCALE_* constants in eval.h for why none of them is zero.
 //
-// `strong` is the side the score currently favours, exactly as mopup picks
-// it: from the sign of the score so far.
+// `strong` is the side the score currently favours, exactly as the mopup
+// decision picks it: from the sign of the score so far.
 static int endgame_scale(const Board& board, Color strong) {
     // 1. The side that is ahead cannot force mate at all. This is the case
     //    that motivated the whole term.
@@ -1537,31 +792,65 @@ static int endgame_scale(const Board& board, Color strong) {
     return SCALE_NORMAL;
 }
 
-// Returns the mopup bonus in centipawns from White's perspective.
-// strong_side: the side with the material advantage.
-// weak_side:   the side being mated.
-static Score mopup_eval(const Board& board, Color strong_side) {
-    Color  weak_side    = ~strong_side;
+// -----------------------------------------------------------------------------
+// Mopup
+// -----------------------------------------------------------------------------
+// In pawnless endings with a decisive material advantage, the PST king tables
+// alone are insufficient to guide conversion -- the engine may wander without
+// making progress. Mopup adds a bonus for two things:
+//
+//   1. Corner distance of the losing king: how far the weak king is from the
+//      center. We want to maximize this -- a king in the corner has fewer
+//      escape squares and is easier to checkmate.
+//      Range: 0 (in the central 2x2 region) to 6 (corner). Computed as the
+//      Manhattan distance from the d-e file range x ranks 4-5.
+//
+//   2. King proximity: the Manhattan distance between the two kings.
+//      We want to minimize this, so we reward (14 - distance).
+//      Range: 0..14. A score of 14 means the kings are adjacent.
+//
+// Activation (decided by the walk, in this order):
+//   - No pawns remain on the board.
+//   - The score so far is at least MOPUP_THRESHOLD (300 cp) from zero.
+//     Below this threshold the position may be drawn -- mopup would make the
+//     engine chase the opponent's king in a drawn endgame.
+//   - The stronger side can force mate at all (cannot_force_mate() above).
+//     K+B, K+N, K+N+N and K+B+B on one colour exceed the threshold on
+//     material alone, yet no sequence of moves forces mate against best
+//     defence; chasing there would make the engine refuse draws to wander.
+// mopup_bonus() computes the bonus only; the walk has checked all three.
 
-    // Insufficient material guard: certain combinations are theoretical draws
-    // -- no sequence of moves can force checkmate against optimal defense.
-    // Without this guard, the strong side's material would exceed
-    // MOPUP_THRESHOLD (300cp), corner-chasing would activate, and the engine
-    // would refuse draws to wander indefinitely chasing the opposing king.
-    //
-    // Drawn combinations covered:
-    //   K + B   vs K          (lone bishop, 330cp)
-    //   K + N   vs K          (lone knight, 320cp)
-    //   K + N+N vs K          (two knights, 640cp -- drawn against optimal play)
-    //   K + B+B vs K          ONLY when both bishops occupy same-colored squares
-    //                         (660cp -- drawn; opposite-colored bishops do mate)
-    // Every combination this guard used to enumerate inline -- lone minor,
-    // two knights, two same-coloured bishops -- now lives in one place.
-    if (cannot_force_mate(board, strong_side))
-        return 0;
+// Returns the Manhattan distance from the central 2x2 region of the board.
+// The central region in 0-based indices is files 3..4 (d and e) and ranks
+// 3..4 (the 4th and 5th ranks in 1-based chess notation). A square inside
+// that region returns 0; the farther it is, the larger the result, up to 6
+// for the four corners.
+static int center_distance(Square sq) {
+    int file = file_of(sq);
+    int rank = rank_of(sq);
+    // For each axis, take the distance to the nearest central coordinate
+    // (file 3 or 4 horizontally, rank 3 or 4 vertically). max(3-x, x-4) is
+    // non-negative when x is outside [3,4] and may be negative when x is
+    // inside; the std::max(_, 0) below clamps that to 0.
+    int fd = std::max(3 - file, file - 4);
+    int rd = std::max(3 - rank, rank - 4);
+    return std::max(fd, 0) + std::max(rd, 0);
+}
 
-    Square strong_king  = board.king_square(strong_side);
-    Square weak_king    = board.king_square(weak_side);
+// Returns the Manhattan distance between two squares (sum of file and rank
+// differences). Used as a king-to-king distance proxy in mopup.
+static int king_distance(Square a, Square b) {
+    return std::abs(file_of(a) - file_of(b))
+         + std::abs(rank_of(a) - rank_of(b));
+}
+
+// Returns the mopup bonus in centipawns from White's perspective: positive
+// when White is the strong side, negative when Black is.
+// strong_side: the side with the material advantage, which can force mate.
+static Score mopup_bonus(const Board& board, Color strong_side) {
+    Color  weak_side   = ~strong_side;
+    Square strong_king = board.king_square(strong_side);
+    Square weak_king   = board.king_square(weak_side);
 
     // The mopup bonus has two additive terms:
     //   1. Drive the weak king toward the corner: bonus grows with how far
@@ -1574,19 +863,334 @@ static Score mopup_eval(const Board& board, Color strong_side) {
     int bonus = MOPUP_CORNER_WEIGHT   *  center_distance(weak_king)
               + MOPUP_PROXIMITY_WEIGHT * (14 - king_distance(strong_king, weak_king));
 
-    // Return from White's perspective: positive if White is the strong side,
-    // negative if Black is. evaluate() handles the final flip for side to move.
     return (strong_side == WHITE) ? Score(bonus) : Score(-bonus);
 }
 
 // =============================================================================
-// PAWN STRUCTURE EVALUATION
+// RECORDERS
 // =============================================================================
-// Evaluates pawn structure for both sides and returns the score from White's
-// perspective, blended by game phase. All terms use bitboard operations --
-// no per-square loops.
+// The evaluation walk below computes the score itself, with the same code
+// in every mode. A recorder only observes what the walk adds. It is the
+// walk's template parameter, so each recorder gets its own compiled copy of
+// the walk and calls into an empty recorder disappear entirely.
 //
-// The five terms and their intuition:
+// The interface every recorder provides:
+//
+//   kSeesTerms           true when the recorder must observe every term.
+//                        When false, the walk may produce part of the score
+//                        without visiting its terms one by one: the
+//                        pawn-structure poles from the EvalContext cache,
+//                        and material and the piece-square terms from the
+//                        board's running sums (Board::psq).
+//   phase(p)             the phase weight of the position (0..256).
+//   term(us, slot, n)    a tuned term: n occurrences, credited to side `us`,
+//                        of the (MG, EG) weight pair whose MG slot is `slot`.
+//                        `n` is the count for that side alone; the walk
+//                        applies the White-minus-Black sign itself.
+//   material(us, v)      PIECE_VALUE v of one piece of side `us`.
+//   mopup(v, status)     the mopup bonus (White's view, 0 when not applied)
+//                        and the reason it was or was not applied.
+//   scale(f)             the endgame scale factor applied to the score.
+
+// evaluate(): records nothing. Every call compiles to nothing, so the walk
+// it drives is the bare score computation.
+struct NoRecorder {
+    static constexpr bool kSeesTerms = false;
+    void phase(int) {}
+    void term(Color, int, int) {}
+    void material(Color, Score) {}
+    void mopup(Score, MopupStatus) {}
+    void scale(int) {}
+};
+
+// trace_evaluate(): counts, per eval_weights[] slot, how many times the walk
+// added it, White counts positive and Black counts negative. Every tuned
+// term contributes the same count to its MG and its EG slot (a feature
+// occurs once, whatever the phase); the blend between the two happens only
+// when the score is reconstructed. Material and mopup, which are not in
+// eval_weights[], go to additional_score.
+struct TraceRecorder {
+    static constexpr bool kSeesTerms = true;
+    EvalTrace& trace;
+
+    void phase(int p) { trace.phase_mg = p; }
+    void term(Color us, int slot, int count) {
+        const int n = (us == WHITE) ? count : -count;
+        trace.coefficients[slot]     += n;
+        trace.coefficients[slot + 1] += n;
+    }
+    void material(Color us, Score v) {
+        trace.additional_score += (us == WHITE) ? v : -v;
+    }
+    void mopup(Score v, MopupStatus) { trace.additional_score += v; }
+    void scale(int f) { trace.endgame_scale = f; }
+};
+
+// breakdown_evaluate(): keeps, per weight group and per side, the raw MG and
+// EG poles the walk added -- count * weight, each side's own contribution
+// from its own point of view. The group of a slot comes from the
+// WEIGHT_GROUPS table (a short linear scan per term: a debug command can
+// afford it).
+struct BreakdownRecorder {
+    static constexpr bool kSeesTerms = true;
+    EvalBreakdown& out;
+
+    void phase(int p) { out.phase_mg = p; }
+    void term(Color us, int slot, int count) {
+        const int g = weight_group_of(slot);
+        out.mg[g][us] += count * eval_weights[slot];
+        out.eg[g][us] += count * eval_weights[slot + 1];
+    }
+    void material(Color us, Score v) { out.material[us] += v; }
+    void mopup(Score v, MopupStatus status) {
+        out.mopup        = v;
+        out.mopup_status = status;
+    }
+    void scale(int f) { out.endgame_scale = f; }
+};
+
+// =============================================================================
+// THE EVALUATION WALK
+// =============================================================================
+// One walk computes the static evaluation for every consumer: evaluate() (the
+// search), trace_evaluate() (the coefficient vector) and breakdown_evaluate()
+// (the "eval" command). It always computes the score; the Recorder template
+// parameter only decides what is recorded on the way (see RECORDERS above).
+//
+// Accumulators. mg_ and eg_ hold the running White-minus-Black totals of
+// every TUNED term at its raw middlegame and endgame poles. material_ holds
+// the non-tuned, phase-independent material exactly, outside the blend. At
+// the end one blend collapses the poles -- the only integer division of the
+// evaluation, and the same expression score_from_trace() applies -- then
+// mopup and the endgame scale are applied and the sign is set for the side
+// to move.
+//
+// Every tuned term the walk visits goes through term(): it adds the weight
+// pair to the poles and tells the recorder. evaluate() also adds two blocks
+// already summed, without visiting their terms: the pawn structure from the
+// cache, and material and the piece-square terms from the board's running
+// sums (see kSeesTerms above). Integer addition is associative and
+// commutative and the totals stay far from overflow, so neither the order in
+// which the sections add their terms nor adding a block as one pre-summed
+// number changes the result.
+//
+// Order of the walk, and where each weight group is computed:
+//   1. phase                    game_phase()
+//   2. material_and_psts()      material; PST_PAWN .. PST_KING (the board's
+//                               running sums for evaluate())
+//   3. pawn_structure()         PAWN_STRUCT, PASSED_BONUS (cached for evaluate())
+//   4. piece_sweep(us), twice   MOBILITY, KNIGHT_OUTPOST, BISHOP_PAIR,
+//                               ROOK_BONUSES, TROPISM, POSITIONAL2's bishop
+//                               outpost; builds the attack maps and counts
+//                               the attackers of each king zone
+//   5. attack maps completed    pawns + pieces + king, per side
+//   6. king_terms(us), twice    KING_SAFETY, SHELTER_STORM, KING_SAFETY_V2
+//   7. threats()                THREAT
+//   8. tempo_and_passers()      POSITIONAL2's tempo and passed-pawn refinements
+//   9. finish()                 one blend + material, mopup, scale, sign
+//
+// Each knight, bishop, rook and queen has its attack set computed once, in
+// step 4; steps 6 and 7 only read the maps built there.
+
+// Index of a piece kind in the per-kind arrays below: PieceType - KNIGHT,
+// so knight 0, bishop 1, rook 2, queen 3. Pawns and kings have their own
+// handling and no index here.
+constexpr int KIND_KNIGHT = 0;
+constexpr int KIND_BISHOP = 1;
+constexpr int KIND_ROOK   = 2;
+constexpr int KIND_QUEEN  = 3;
+constexpr int NUM_KINDS   = 4;
+
+// The MG slot of each kind's weight in the groups that have one weight per
+// kind, indexed by KIND_*. Written out from the named offsets (not computed
+// from the kind index) so a layout change in eval.h cannot silently shift
+// them.
+static constexpr int MOBILITY_SLOT[NUM_KINDS] = {
+    MOBILITY_START + W_MOBILITY_KNIGHT_MG,
+    MOBILITY_START + W_MOBILITY_BISHOP_MG,
+    MOBILITY_START + W_MOBILITY_ROOK_MG,
+    MOBILITY_START + W_MOBILITY_QUEEN_MG
+};
+// First (distance-1) slot of each kind's four tropism buckets; bucket b is
+// at + b * 2, since the buckets are consecutive (MG, EG) pairs.
+static constexpr int TROPISM_SLOT[NUM_KINDS] = {
+    TROPISM_START + W_TROP_KNIGHT_D1_MG,
+    TROPISM_START + W_TROP_BISHOP_D1_MG,
+    TROPISM_START + W_TROP_ROOK_D1_MG,
+    TROPISM_START + W_TROP_QUEEN_D1_MG
+};
+static constexpr int KS_ATTACKER_SLOT[NUM_KINDS] = {
+    KING_SAFETY_START + W_KS_ATTACKER_KNIGHT_MG,
+    KING_SAFETY_START + W_KS_ATTACKER_BISHOP_MG,
+    KING_SAFETY_START + W_KS_ATTACKER_ROOK_MG,
+    KING_SAFETY_START + W_KS_ATTACKER_QUEEN_MG
+};
+static constexpr int SAFE_CHECK_SLOT[NUM_KINDS] = {
+    KING_SAFETY_V2_START + W_KSV2_SAFECHECK_N_MG,
+    KING_SAFETY_V2_START + W_KSV2_SAFECHECK_B_MG,
+    KING_SAFETY_V2_START + W_KSV2_SAFECHECK_R_MG,
+    KING_SAFETY_V2_START + W_KSV2_SAFECHECK_Q_MG
+};
+
+template <typename Recorder>
+class EvalWalk {
+public:
+    EvalWalk(const Board& board, Recorder& rec) : board_(board), rec_(rec) {}
+
+    // Runs the whole evaluation and returns the score from the side to
+    // move's perspective. `ctx` is only used when the recorder lets the walk
+    // take the pawn cache (Recorder::kSeesTerms false); the other recorders
+    // pass nullptr.
+    Score run(EvalContext* ctx);
+
+private:
+    const Board& board_;
+    Recorder&    rec_;
+
+    // The running poles and the exact material term (see above).
+    int   mg_       = 0;
+    int   eg_       = 0;
+    Score material_ = 0;
+
+    // Facts about the position computed once in run() and read by several
+    // sections. Arrays are indexed [WHITE] / [BLACK].
+    Bitboard occ_          = 0;   // all pieces of both sides
+    Bitboard pawns_[2]     = {};  // each side's pawns
+    Bitboard pawn_atk_[2]  = {};  // squares each side's pawns attack
+    Square   king_sq_[2]   = {};  // each side's king square
+    Bitboard king_zone_[2] = {};  // king square + its (up to) 8 neighbours
+
+    // Built by piece_sweep(). atk_[side][kind] is the union of the attack
+    // sets of that side's pieces of that kind; zone_hits_[side][kind] counts
+    // that side's pieces of that kind whose attacks reach the ENEMY king
+    // zone; all_atk_[side] (completed in run()) is every square the side
+    // attacks -- pawns, pieces and king.
+    Bitboard atk_[2][NUM_KINDS]       = {};
+    int      zone_hits_[2][NUM_KINDS] = {};
+    Bitboard all_atk_[2]              = {};
+
+    void  term(Color us, int slot, int count);
+    void  material_and_psts();
+    void  pawn_structure(EvalContext* ctx);
+    void  pawn_terms();
+    void  piece_attacks(Color us, int kind, Square sq, Bitboard att,
+                        Bitboard mob_area);
+    void  piece_sweep(Color us);
+    void  king_terms(Color us);
+    void  threats();
+    void  tempo_and_passers();
+    Score finish(int phase);
+};
+
+// -----------------------------------------------------------------------------
+// term: one tuned term
+// -----------------------------------------------------------------------------
+// `count` occurrences of the weight pair whose MG slot is `slot`, credited to
+// side `us`. White's terms add to the poles and Black's subtract, which keeps
+// the poles White-minus-Black. The EG weight is always the slot after the MG
+// weight (see the layout notes in eval.h).
+template <typename Recorder>
+inline void EvalWalk<Recorder>::term(Color us, int slot, int count) {
+    const int n = (us == WHITE) ? count : -count;
+    mg_ += n * eval_weights[slot];
+    eg_ += n * eval_weights[slot + 1];
+    rec_.term(us, slot, count);
+}
+
+// -----------------------------------------------------------------------------
+// run: the walk, in order
+// -----------------------------------------------------------------------------
+template <typename Recorder>
+Score EvalWalk<Recorder>::run(EvalContext* ctx) {
+    const int phase = game_phase(board_);
+    rec_.phase(phase);
+
+    // Position facts shared by the sections below.
+    occ_ = board_.occupancy();
+    for (Color c : { WHITE, BLACK }) {
+        pawns_[c]     = board_.piece_bb(c, PAWN);
+        pawn_atk_[c]  = pawn_attacks_bb(c, pawns_[c]);
+        king_sq_[c]   = board_.king_square(c);
+        // king_attack() gives the up-to-8 neighbours; OR in the king's own
+        // square to get the zone.
+        king_zone_[c] = king_attack(king_sq_[c]) | square_bb(king_sq_[c]);
+    }
+
+    material_and_psts();
+    pawn_structure(ctx);
+
+    // Both sweeps must finish before the king terms run: a king's safety
+    // reads the attack maps and zone counts of the OTHER side's pieces.
+    piece_sweep(WHITE);
+    piece_sweep(BLACK);
+
+    // Everything each side attacks: the same set Board::attacked_by() builds,
+    // assembled here from the maps the sweep already has.
+    for (Color c : { WHITE, BLACK }) {
+        all_atk_[c] = pawn_atk_[c]
+                    | atk_[c][KIND_KNIGHT] | atk_[c][KIND_BISHOP]
+                    | atk_[c][KIND_ROOK]   | atk_[c][KIND_QUEEN]
+                    | king_attack(king_sq_[c]);
+    }
+
+    king_terms(WHITE);
+    king_terms(BLACK);
+    threats();
+    tempo_and_passers();
+    return finish(phase);
+}
+
+// -----------------------------------------------------------------------------
+// Material and piece-square tables
+// -----------------------------------------------------------------------------
+// Material is phase-independent and deliberately not tuned, so it goes to the
+// exact material_ term (the trace keeps it in additional_score for the same
+// reason). Each piece's raw PST entries go to the poles: one occurrence of
+// the (MG, EG) pair of its square, mirrored for Black (pst_slot(), eval.h).
+// They are summed into the poles and blended once at the end with everything
+// else, never per piece -- see the 1.6 and 1.7 notes above for why that
+// ordering matters to the bit-exact trace.
+//
+// evaluate() takes these sums ready-made. The board keeps, per side, the sum
+// of exactly these entries over that side's pieces (Board::psq, maintained by
+// the piece helpers in board.cpp), so White's sums minus Black's are what the
+// loop below would add up, and the integers are identical. The recorders
+// need every piece's term individually, so they keep the loop; that is also
+// what turns the trace's and the "eval" breakdown's checks against
+// evaluate() into a comparison of the board's running sums with a count from
+// scratch.
+template <typename Recorder>
+void EvalWalk<Recorder>::material_and_psts() {
+    if constexpr (!Recorder::kSeesTerms) {
+        // evaluate(): the board's running sums, White's minus Black's, as
+        // the poles and material_ are White-minus-Black.
+        const PsqAccumulator& w = board_.psq[WHITE];
+        const PsqAccumulator& b = board_.psq[BLACK];
+        mg_       += w.mg - b.mg;
+        eg_       += w.eg - b.eg;
+        material_ += w.material - b.material;
+    } else {
+        // Trace and breakdown: every piece one by one, so that each piece's
+        // material and piece-square term reaches the recorder.
+        for (Color us : { WHITE, BLACK }) {
+            for (int pt = PAWN; pt <= KING; pt++) {
+                Bitboard bb = board_.piece_bb(us, PieceType(pt));
+                while (bb) {
+                    const Square sq = pop_lsb(bb);
+                    const Score  v  = PIECE_VALUE[pt];
+                    material_ += (us == WHITE) ? v : -v;
+                    rec_.material(us, v);
+                    term(us, pst_slot(us, PieceType(pt), sq), 1);
+                }
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Pawn structure
+// -----------------------------------------------------------------------------
+// Five terms, all from bitboard operations, each tapered:
 //
 // ISOLATED: a pawn with no friendly pawns on adjacent files has no support
 //   and controls fewer squares. Penalty per isolated pawn.
@@ -1600,183 +1204,127 @@ static Score mopup_eval(const Board& board, Color strong_side) {
 //   Penalty per backward pawn.
 //
 // PASSED: no enemy pawn can ever capture or block this pawn on its path to
-//   promotion. Passed pawns are winning endgame assets. Bonus scaled by rank:
-//   the closer to promotion, the larger the bonus.
+//   promotion. Passed pawns are winning endgame assets. Bonus by the pawn's
+//   relative rank (PASSED_BONUS group): the closer to promotion, the larger.
+//   Relative rank 0 (the owner's back rank) and 7 (the promotion rank) can
+//   never hold a pawn, so their slots exist only for simple indexing and stay
+//   0. Rank 1 -- the pawn's starting rank -- can: a pawn that has never moved
+//   is passed when no enemy pawn is left ahead of it on its own or adjacent
+//   files, and that slot is fitted like the others. The fit is free to make
+//   the EG values larger than the MG ones: a passed pawn in the endgame is
+//   often decisive, while in a piece-heavy middlegame it may be blockaded or
+//   attacked before it queens.
 //
 // CONNECTED: a pawn diagonally supported by a friendly pawn. Connected pawns
 //   are mobile and mutually defending -- harder to attack than isolated ones.
 //   Small bonus per connected pawn.
 //
-// All five terms are tapered. Each constant exists in both MG and EG forms
-// (see eval.h) and PASSED_BONUS has parallel MG/EG arrays (below). The
-// function takes the current phase_mg as a parameter and returns the blended
-// score in centipawns, from White's perspective.
+// Both sides run the same code; Black uses the same logic with north/south
+// swapped (shift direction inverted).
 //
-// All computations are symmetric: White uses the actual bitboard operations,
-// Black uses the same logic with north/south swapped (shift direction inverted).
-
-// Returns a bitboard with all squares on a given file set.
-// Used to detect doubled pawns and build passed pawn masks.
-static inline Bitboard file_bb(int f) {
-    return FILE_A_BB << f;
+// THE PAWN CACHE. These terms read exactly two things from the board -- the
+// two pawn bitboards -- and add raw poles, not a blended score, so not even
+// the game phase changes them. Their sum depends on pawn placement alone,
+// which is exactly what Board::pawn_hash keys. Pawn structure changes rarely
+// inside a search, so the same key recurs across most of a subtree, and the
+// cache in the EvalContext turns a full recomputation into one 64-bit
+// comparison for the large majority of evaluate() calls.
+//
+// Entries self-invalidate: a hit requires the full 64-bit key to match, so a
+// slot holding a different structure simply misses and is overwritten. There
+// is deliberately no clear() -- nothing in a running engine can change what a
+// given pawn structure evaluates to, since eval_weights are fixed at runtime.
+// The empty-slot sentinel, key 0, is also the genuine key of a pawnless
+// position, and the collision is exact: with no pawns every term iterates
+// zero times and the poles are (0, 0), what a zeroed slot holds. The bench
+// covers it (position 10 is KBN vs K), so the fingerprint would move if this
+// ever stopped being true.
+//
+// Only evaluate() uses the cache: the trace and the breakdown must see every
+// term, which a cached pair of poles does not carry, so they always run
+// pawn_terms(). That keeps them free of shared state.
+template <typename Recorder>
+void EvalWalk<Recorder>::pawn_structure(EvalContext* ctx) {
+    if constexpr (Recorder::kSeesTerms) {
+        (void)ctx;  // no cache: every term is visited and recorded
+        pawn_terms();
+    } else {
+        PawnCacheEntry& e =
+            ctx->pawn_cache[board_.pawn_hash & uint64_t(EvalContext::PAWN_CACHE_SIZE - 1)];
+        if (e.key == board_.pawn_hash) {
+            mg_ += e.mg;
+            eg_ += e.eg;
+            return;
+        }
+        // Miss: compute the terms into the running poles, and store their
+        // sum -- the difference the computation made -- under this key.
+        const int mg_before = mg_;
+        const int eg_before = eg_;
+        pawn_terms();
+        e.key = board_.pawn_hash;
+        e.mg  = int32_t(mg_ - mg_before);
+        e.eg  = int32_t(eg_ - eg_before);
+    }
 }
 
-// Returns a bitboard of all squares on files adjacent to file f (but not f itself).
-// Used to detect isolated pawns: if (pawns & adjacent_files(f)) == 0, isolated.
-
-// Note on the passed-pawn bonus table. Its per-rank values live as 16
-// entries of the central eval_weights[] array starting at PASSED_BONUS_START
-// (8 ranks * 2 phases, MG and EG interleaved). pawn_structure() reads them
-// directly. The first two ranks (0, 1) and rank 7 are always 0 because a
-// passed pawn cannot exist on those ranks (rank 1 for white means White's
-// starting rank, rank 7 from White's perspective is the promotion rank for
-// White -- a pawn there has already promoted, so it is no longer indexed).
-// Tuning will likely raise the EG values relative to the MG values, since a
-// passed pawn in the endgame is often decisive while in a piece-heavy
-// middlegame it may be blockaded or attacked before it queens.
-
-static void pawn_structure_compute(const Board& board, int& mg_out, int& eg_out) {
-    // Running totals for the two phase poles. mg_score accumulates the
-    // middlegame contribution, eg_score the endgame contribution; both are
-    // tracked from White's perspective (White additions are positive, Black
-    // additions are negative). At the end of the function a single integer
-    // division blends them by phase_mg.
-    //
-    // Why two accumulators instead of one per side. We use the "blend of the
-    // difference" convention:
-    //
-    //   blend((wMG - bMG), (wEG - bEG))     [Option B]
-    //
-    // rather than the alternative "difference of the blends":
-    //
-    //   blend(wMG, wEG) - blend(bMG, bEG)   [Option A]
-    //
-    // With MG == EG (the initial state of 1.6) the two give identical
-    // results. With MG != EG they differ by up to ~1 cp from integer
-    // truncation. We use Option B for two reasons: (1) it does a single
-    // integer division instead of two, and (2) it matches the convention
-    // used by external evaluation tooling that consumes per-position MG and
-    // EG totals separately and blends them at the very end. Producing the
-    // engine's score under the same convention keeps internal and external
-    // values bit-identical for any given position, which is essential when
-    // diagnosing discrepancies.
-    int mg_score = 0;
-    int eg_score = 0;
-
-    Bitboard white_pawns = board.piece_bb(WHITE, PAWN);
-    Bitboard black_pawns = board.piece_bb(BLACK, PAWN);
-
+template <typename Recorder>
+void EvalWalk<Recorder>::pawn_terms() {
     // ------------------------------------------------------------------------
-    // Precompute "attack spans" for both sides.
+    // Attack spans for both sides.
     //
     // A pawn's attack span is the set of squares it (or its descendants on
     // the same file structure) could ever attack on the way to promotion.
     // For a white pawn on e4 that means d5, d6, ..., d8 and f5, f6, ..., f8:
-    // the diagonal capture squares NE/NW from the pawn, swept forward.
-    //
-    // We need attack spans for two terms in this function:
-    //   (1) PASSED detection -- a passed pawn has no enemy pawn in its front
-    //       file or its attack span (the enemy can never capture it on its way).
-    //   (2) BACKWARD detection -- a backward pawn is one whose own square is
-    //       NOT inside its side's attack span (no friendly pawn behind on an
-    //       adjacent file could push to defend it).
-    //
-    // We build a span by computing pawn attacks one step forward, then
-    // flooding that bitboard further ahead through all remaining ranks.
+    // the diagonal capture squares NE/NW from the pawn, swept forward. The
+    // BACKWARD term needs them: a backward pawn is one whose own square is
+    // NOT inside its side's attack span (no friendly pawn behind on an
+    // adjacent file could push to defend it). A span is the one-step pawn
+    // attacks, flooded toward the promotion edge.
     // ------------------------------------------------------------------------
-
-    // Flood-fill helpers: propagate a bitboard north or south through every
-    // rank. Doubling each shift (8 -> 16 -> 32) achieves the full board height
-    // in three OR-shift steps, since 8 + 16 + 32 = 56 = 7 rank shifts max.
-    auto fill_north = [](Bitboard b) -> Bitboard {
-        b |= b << 8; b |= b << 16; b |= b << 32;
-        return b;
-    };
-    auto fill_south = [](Bitboard b) -> Bitboard {
-        b |= b >> 8; b |= b >> 16; b |= b >> 32;
-        return b;
+    const Bitboard attack_span[2] = {
+        fill_north_bb(pawn_attacks_bb(WHITE, pawns_[WHITE])),
+        fill_south_bb(pawn_attacks_bb(BLACK, pawns_[BLACK]))
     };
 
-    // Full forward attack span for each side: start from one-step pawn
-    // attacks, then flood toward the promotion edge.
-    Bitboard white_attack_span = fill_north(pawn_attacks_bb(WHITE, white_pawns));
-    Bitboard black_attack_span = fill_south(pawn_attacks_bb(BLACK, black_pawns));
-
-    // -------------------------------------------------------------------------
-    // Evaluate each color's pawn structure
-    // -------------------------------------------------------------------------
-    // We loop over files (0..7) for doubled/isolated detection,
-    // then loop over individual pawns for backward/passed/connected.
-
-    for (Color c : {WHITE, BLACK}) {
-        Bitboard our_pawns   = (c == WHITE) ? white_pawns  : black_pawns;
-        Bitboard their_pawns = (c == WHITE) ? black_pawns  : white_pawns;
-        // Sign carries the side: White contributions add to the mg/eg
-        // accumulators with +1, Black contributions subtract them with -1.
-        // This keeps the running totals as "White minus Black" throughout,
-        // which is what the final blend formula expects.
-        int sign = (c == WHITE) ? +1 : -1;
+    for (Color c : { WHITE, BLACK }) {
+        const Bitboard our_pawns   = pawns_[c];
+        const Bitboard their_pawns = pawns_[~c];
 
         // --- ISOLATED and DOUBLED: loop over files ---
         for (int f = 0; f < 8; f++) {
-            Bitboard pawns_on_file = our_pawns & file_bb(f);
+            const Bitboard pawns_on_file = our_pawns & file_bb(f);
             if (!pawns_on_file) continue;
 
-            int count = popcount(pawns_on_file);
+            const int count = popcount(pawns_on_file);
 
-            // Doubled: more than one pawn on the file.
-            if (count > 1) {
-                mg_score += sign * eval_weights[PAWN_STRUCT_START + W_PAWN_DOUBLED_MG] * (count - 1);
-                eg_score += sign * eval_weights[PAWN_STRUCT_START + W_PAWN_DOUBLED_EG] * (count - 1);
-            }
+            // Doubled: more than one pawn on the file, one penalty per extra.
+            if (count > 1)
+                term(c, PAWN_STRUCT_START + W_PAWN_DOUBLED_MG, count - 1);
 
-            // Isolated: no friendly pawns on adjacent files.
-            if (!(our_pawns & adjacent_files_bb(f))) {
-                mg_score += sign * eval_weights[PAWN_STRUCT_START + W_PAWN_ISOLATED_MG] * count;
-                eg_score += sign * eval_weights[PAWN_STRUCT_START + W_PAWN_ISOLATED_EG] * count;
-            }
+            // Isolated: no friendly pawns on adjacent files; every pawn of
+            // the file is isolated.
+            if (!(our_pawns & adjacent_files_bb(f)))
+                term(c, PAWN_STRUCT_START + W_PAWN_ISOLATED_MG, count);
         }
 
-        // --- BACKWARD, PASSED, CONNECTED: loop over individual pawns ---
+        // --- PASSED, BACKWARD, CONNECTED: loop over individual pawns ---
         Bitboard pawns = our_pawns;
         while (pawns) {
-            Square sq   = pop_lsb(pawns);
-            int    rank = rank_of(sq);
+            const Square sq = pop_lsb(pawns);
 
             // "Stop square" = the square immediately in front of this pawn,
-            // i.e. where it would move if it advanced one square. We test the
-            // safety of this square in the backward-pawn check below.
-            // For White, "in front" is +8 (one rank up); for Black, -8.
-            Square stop = (c == WHITE) ? Square(sq + 8) : Square(sq - 8);
+            // i.e. where it would move if it advanced one square: +8 (one
+            // rank up) for White, -8 for Black. A pawn never stands on the
+            // last rank, so the stop square is always on the board.
+            const Square stop = (c == WHITE) ? Square(sq + 8) : Square(sq - 8);
 
             // ----- PASSED -----
-            // A pawn is passed if no enemy pawn can block or capture it on
-            // its way to promotion. Concretely, the union of:
-            //   - its front file from the stop square forward, and
-            //   - the two adjacent files from the stop square forward
-            // must contain no enemy pawns.
-            //
-            // We compute that union per-pawn by flooding the relevant single
-            // square (stop) and the pawn's diagonal attacks to the promotion
-            // edge. Direction depends on color.
-            Bitboard this_front;
-            Bitboard this_attack_forward;
-            if (c == WHITE) {
-                this_front          = fill_north(square_bb(stop));
-                this_attack_forward = fill_north(pawn_attacks_bb(c, square_bb(sq)));
-            } else {
-                this_front          = fill_south(square_bb(stop));
-                this_attack_forward = fill_south(pawn_attacks_bb(c, square_bb(sq)));
-            }
-            bool is_passed = !(their_pawns & (this_front | this_attack_forward));
-            if (is_passed) {
-                // Index the per-rank tables from the pawn's own perspective:
-                // White uses its absolute rank, Black mirrors (7 - rank).
-                int bonus_rank = (c == WHITE) ? rank : (7 - rank);
-                // PASSED_BONUS lives in eval_weights as 8 ranks * 2 phases
-                // interleaved (MG at base + rank*2 + 0, EG at +1).
-                mg_score += sign * eval_weights[PASSED_BONUS_START + bonus_rank * 2 + 0];
-                eg_score += sign * eval_weights[PASSED_BONUS_START + bonus_rank * 2 + 1];
+            // The PASSED_BONUS row is indexed by the pawn's own relative
+            // rank: White uses its absolute rank, Black mirrors (7 - rank).
+            const bool passed = is_passed_pawn(sq, c, their_pawns);
+            if (passed) {
+                const int bonus_rank = (c == WHITE) ? rank_of(sq) : 7 - rank_of(sq);
+                term(c, PASSED_BONUS_START + bonus_rank * 2, 1);
             }
 
             // ----- BACKWARD -----
@@ -1784,986 +1332,568 @@ static void pawn_structure_compute(const Board& board, int& mg_out, int& eg_out)
             // and no friendly pawn can come to its defense. Formally:
             //   1. The stop square is attacked by some enemy pawn (any advance
             //      walks into a capture).
-            //   2. No friendly pawn could push to defend the stop square (i.e.
-            //      this pawn lies on a square no friendly pawn attack-span
-            //      reaches; meaning no pawn behind us on an adjacent file
-            //      could ever push up to support).
-            //
-            // We approximate condition 2 with a bitboard test:
-            //   our pawn at `sq` is supported-from-behind iff (square_bb(sq) &
-            //   friendly_attack_span) is non-zero. If zero, no friendly pawn
-            //   could ever defend us by advancing -- we are backward.
-            //
-            // We exclude pawns that are already classified as passed (a passed
-            // pawn is a good thing even if it happens to be backward by this
-            // definition) and pawns already counted as isolated (their isolation
-            // penalty above covers the same weakness).
-            Bitboard friendly_attack_span = (c == WHITE) ? white_attack_span
-                                                         : black_attack_span;
-            bool stop_attacked_by_enemy = (pawn_attacks_bb(c, square_bb(stop))
-                                           & their_pawns) != 0;
-            bool no_friendly_support    = !(square_bb(sq) & friendly_attack_span);
-            if (stop_attacked_by_enemy && no_friendly_support && !is_passed) {
-                mg_score += sign * eval_weights[PAWN_STRUCT_START + W_PAWN_BACKWARD_MG];
-                eg_score += sign * eval_weights[PAWN_STRUCT_START + W_PAWN_BACKWARD_EG];
-            }
+            //   2. No friendly pawn could push to defend it: its square is
+            //      not in its own side's attack span (no pawn behind on an
+            //      adjacent file can ever come up beside it).
+            // Passed pawns are excluded -- a passed pawn is an asset even when
+            // it fits this definition -- and an isolated pawn is NOT excluded:
+            // a pawn can carry both penalties.
+            const bool stop_attacked = (pawn_attacks_bb(c, square_bb(stop))
+                                        & their_pawns) != 0;
+            const bool no_support    = !(square_bb(sq) & attack_span[c]);
+            if (stop_attacked && no_support && !passed)
+                term(c, PAWN_STRUCT_START + W_PAWN_BACKWARD_MG, 1);
 
             // ----- CONNECTED -----
             // A pawn is connected when a friendly pawn diagonally defends its
             // square. Trick: the squares from which a friendly pawn would
             // attack `sq` are exactly the squares that an enemy pawn standing
             // on `sq` would attack. So pawn_attacks_bb(~c, square_bb(sq))
-            // gives those would-be defender squares; AND with our_pawns tells
+            // gives those would-be defender squares; AND with our pawns tells
             // us if any friendly pawn actually sits there.
-            if (pawn_attacks_bb(~c, square_bb(sq)) & our_pawns) {
-                mg_score += sign * eval_weights[PAWN_STRUCT_START + W_PAWN_CONNECTED_MG];
-                eg_score += sign * eval_weights[PAWN_STRUCT_START + W_PAWN_CONNECTED_EG];
-            }
+            if (pawn_attacks_bb(~c, square_bb(sq)) & our_pawns)
+                term(c, PAWN_STRUCT_START + W_PAWN_CONNECTED_MG, 1);
         }
     }
-
-    // Raw totals out. The single tapered blend lives in evaluate(),
-    // mirroring score_from_trace().
-    mg_out = mg_score;
-    eg_out = eg_score;
 }
 
-// =============================================================================
-// POSITIONAL EVALUATION
-// =============================================================================
-// PAWN HASH -- cache in front of pawn_structure_compute()
-// =============================================================================
-// pawn_structure_compute() above is a pure function of the pawn configuration.
-// It reads exactly two things from the board -- piece_bb(WHITE, PAWN) and
-// piece_bb(BLACK, PAWN) -- and returns the RAW middlegame and endgame poles;
-// the tapered blend lives in evaluate(), so not even the game phase can change
-// its result. Nothing else about the position can either: the passed-pawn
-// refinements that do read kings and blockading pieces live in
-// positional2_counts(), not here. Its output therefore depends on pawn
-// placement alone, which is exactly what Board::pawn_hash keys.
+// -----------------------------------------------------------------------------
+// Piece sweep: every knight, bishop, rook and queen of one side, once
+// -----------------------------------------------------------------------------
+// Each piece's attack set is computed here and nowhere else. From that one
+// set, piece_attacks() derives everything that needs it:
 //
-// Pawn structure changes rarely inside a search, so the same key recurs across
-// most of a subtree and the table turns a full recomputation into one 64-bit
-// comparison for the large majority of evaluate() calls.
+// MOBILITY: each minor and major piece scores a weight per safe square it
+//   can reach. "Safe" excludes squares occupied by our own pieces and squares
+//   attacked by enemy pawns (which would let an enemy pawn capture anything
+//   that lands there). Each piece kind has its own weight pair.
 //
-// Entries self-invalidate: a hit requires the full 64-bit key to match, so a
-// slot holding a different structure simply misses and is overwritten. There
-// is deliberately no clear() -- nothing in a running engine can change what a
-// given pawn structure evaluates to, since eval_weights are fixed at runtime.
+// KING-ZONE ATTACKERS (consumed by king_terms() of the OTHER side): whether
+//   the piece's attacks reach the enemy king zone, counted per kind.
 //
-// The empty-slot sentinel is key == 0, which is also the genuine key of a
-// pawnless position. That collision is harmless and exact rather than lucky:
-// with both pawn bitboards empty every term below iterates zero times, so
-// pawn_structure_compute() returns (0, 0) -- precisely what a zeroed slot
-// holds. The bench covers it (position 10 is KBN vs K), so the fingerprint
-// would move if this ever stopped being true.
+// ATTACK MAPS (consumed by king_terms() and threats()): the union of the
+//   attack sets per kind.
 //
-// Not compiled into the calibration build (-DFACON_NO_PAWN_CACHE). That
-// build extracts coefficients across several threads, each calling
-// trace_evaluate() and therefore this function; a shared mutable table would
-// be a data race. That build gains nothing from the cache anyway.
-#ifndef FACON_NO_PAWN_CACHE
-
-struct PawnEntry {
-    uint64_t key;  // full pawn key of the cached structure
-    int16_t  mg;   // raw middlegame pole
-    int16_t  eg;   // raw endgame pole
-};
-
-// 2^14 entries * 12 bytes = 192 KB. Power of two so the index is a mask.
-constexpr int      PAWN_CACHE_BITS = 14;
-constexpr uint64_t PAWN_CACHE_MASK = (uint64_t(1) << PAWN_CACHE_BITS) - 1;
-
-static PawnEntry pawn_cache[uint64_t(1) << PAWN_CACHE_BITS];
-
-static void pawn_structure(const Board& board, int& mg_out, int& eg_out) {
-    PawnEntry& e = pawn_cache[board.pawn_hash & PAWN_CACHE_MASK];
-    if (e.key == board.pawn_hash) {
-        mg_out = e.mg;
-        eg_out = e.eg;
-        return;
-    }
-    pawn_structure_compute(board, mg_out, eg_out);
-    e.key = board.pawn_hash;
-    e.mg  = int16_t(mg_out);
-    e.eg  = int16_t(eg_out);
+// PIECE TROPISM: rewards having your pieces close to the enemy king -- a
+//   positional pressure term complementary to king safety (king safety
+//   penalizes the defender for attackers on the king zone; tropism rewards
+//   the attacker for proximity). The Chebyshev distance to the enemy king is
+//   bucketed into {1, 2, 3, 4-or-more}, and each (piece kind, bucket) pair
+//   has its own tunable weight. Bucketing keeps the model linear in the
+//   weights -- a hard requirement for the fit -- while letting the
+//   distance->value relationship be non-linear: the fit can make a queen
+//   adjacent to the king worth far more than one three squares out. The 4+
+//   bucket lumps together every piece far enough to exert little pressure.
+//
+// Kind-specific terms follow in piece_sweep() itself: the knight and bishop
+// outposts, the bishop pair, the rook's files and seventh rank. The queen has
+// only the shared terms: its placement is handled by the queen PST, and its
+// position-driven value is dominated by raw material anyway.
+template <typename Recorder>
+inline void EvalWalk<Recorder>::piece_attacks(Color us, int kind, Square sq,
+                                              Bitboard att, Bitboard mob_area) {
+    const Color them = ~us;
+    atk_[us][kind] |= att;
+    term(us, MOBILITY_SLOT[kind], popcount(att & mob_area));
+    if (att & king_zone_[them])
+        zone_hits_[us][kind]++;
+    term(us, TROPISM_SLOT[kind]
+             + tropism_bucket(chebyshev_distance(sq, king_sq_[them])) * 2, 1);
 }
 
-#else  // FACON_NO_PAWN_CACHE
+template <typename Recorder>
+void EvalWalk<Recorder>::piece_sweep(Color us) {
+    const Color    them      = ~us;
+    const Bitboard our_pawns = pawns_[us];
 
-static inline void pawn_structure(const Board& board, int& mg_out, int& eg_out) {
-    pawn_structure_compute(board, mg_out, eg_out);
-}
+    // Squares available for mobility: not occupied by own pieces and not
+    // attacked by enemy pawns (unsafe squares are penalized implicitly by
+    // excluding them from the mobility count).
+    const Bitboard mob_area = ~board_.by_color[us] & ~pawn_atk_[them];
 
-#endif  // FACON_NO_PAWN_CACHE
+    // Relative rank of a square for `us`: 0 = own back rank, 7 = the last.
+    auto rel_rank = [us](Square sq) {
+        return (us == WHITE) ? rank_of(sq) : 7 - rank_of(sq);
+    };
 
-// =============================================================================
-// Returns positional bonuses beyond material and PSTs, from White's
-// perspective, blended by game phase. Five terms:
-//
-// MOBILITY: each minor and major piece scores a small bonus per safe square
-//   it can reach. "Safe" excludes squares occupied by our own pieces and
-//   squares attacked by enemy pawns (which would let an enemy pawn capture
-//   anything that lands there). Different piece types get different per-square
-//   weights -- see MOBILITY_*_MG / MOBILITY_*_EG constants in eval.h.
-//
-// KNIGHT OUTPOSTS: a knight standing on a square in advanced enemy territory
-//   that no enemy pawn can ever attack gets a bonus. Strength depends on
-//   whether a friendly pawn currently defends the square.
-//
-// ROOK PLACEMENT: rooks score bonuses for sitting on (semi-)open files and
-//   on the 7th rank.
-//
-// BISHOP PAIR: a one-time bonus when both bishops are still on the board.
-//
-// QUEEN ACTIVITY: only mobility for the queen -- placement is handled by the
-//   queen PST.
-//
-// All terms are tapered. Each constant exists in MG and EG forms (eval.h).
-// The function accumulates running mg/eg totals across all five terms and
-// both sides and returns them raw, from White's perspective, through the
-// out-parameters. The single tapered blend lives in evaluate().
-//
-// All computations are bitboard-based and process both colors inside a single
-// outer loop. The function is called once per evaluate() invocation.
+    // ----- KNIGHTS: shared terms + outposts -----
+    Bitboard knights = board_.piece_bb(us, KNIGHT);
+    while (knights) {
+        const Square   sq  = pop_lsb(knights);
+        const Bitboard att = knight_attack(sq);
+        piece_attacks(us, KIND_KNIGHT, sq, att, mob_area);
 
-static void positional_eval(const Board& board, int& mg_out, int& eg_out,
-                            ThreatCounts& tc_out) {
-    // Running mg/eg totals, from White's perspective. White contributions
-    // add to the accumulators with sign +1, Black contributions with sign -1.
-    int mg_score = 0;
-    int eg_score = 0;
-
-    Bitboard occ         = board.occupancy();
-    Bitboard white_pawns = board.piece_bb(WHITE, PAWN);
-    Bitboard black_pawns = board.piece_bb(BLACK, PAWN);
-
-    // Pawn attack spans: squares attacked by enemy pawns. Used to exclude
-    // unsafe squares from mobility and to detect knight outposts.
-    Bitboard white_pawn_attacks = pawn_attacks_bb(WHITE, white_pawns);
-    Bitboard black_pawn_attacks = pawn_attacks_bb(BLACK, black_pawns);
-
-    // Attack maps for threat evaluation, accumulated as the mobility sweep
-    // below generates each piece's attack set anyway. See the THREAT section
-    // for why the maps are built here instead of in a sweep of their own.
-    Bitboard pawn_atk[2]  = { white_pawn_attacks, black_pawn_attacks };
-    Bitboard minor_atk[2] = { 0, 0 };
-    Bitboard rook_atk[2]  = { 0, 0 };
-    Bitboard all_atk[2]   = { 0, 0 };
-
-    // --- Process each color ---
-    for (int c = WHITE; c <= BLACK; c++) {
-        Color us   = Color(c);
-        // Sign carries the side: White adds to the running totals as +,
-        // Black subtracts. Final result is (white - black) per phase.
-        int sign = (us == WHITE) ? +1 : -1;
-
-        Bitboard our_pieces   = board.by_color[us];
-        Bitboard enemy_pawn_attacks = (us == WHITE) ? black_pawn_attacks : white_pawn_attacks;
-
-        // Squares available for mobility: not occupied by own pieces and
-        // not attacked by enemy pawns (unsafe squares are penalized implicitly
-        // by excluding them from the mobility count).
-        Bitboard mob_area = ~our_pieces & ~enemy_pawn_attacks;
-
-        // ----- KNIGHT MOBILITY + OUTPOSTS -----
-        Bitboard knights = board.piece_bb(us, KNIGHT);
-        while (knights) {
-            Square sq = pop_lsb(knights);
-            Bitboard katt = knight_attack(sq);
-            minor_atk[c] |= katt;
-            int moves = popcount(katt & mob_area);
-            mg_score += sign * eval_weights[MOBILITY_START + W_MOBILITY_KNIGHT_MG] * moves;
-            eg_score += sign * eval_weights[MOBILITY_START + W_MOBILITY_KNIGHT_EG] * moves;
-
-            // Knight outpost: on relative ranks 4-6 (advanced enemy territory),
-            // not attackable by any enemy pawn now or in the future, with a
-            // graduated bonus depending on whether a friendly pawn supports
-            // (defends) the square.
-            int rel_rank = (us == WHITE) ? rank_of(sq) : 7 - rank_of(sq);
-            if (rel_rank >= 3 && rel_rank <= 5) {
-                // Check if any enemy pawn on adjacent files can advance to attack this square.
-                int f = file_of(sq);
-                Bitboard adj = adjacent_files_bb(f);
-                Bitboard enemy_pawns_adj = (us == WHITE) ? (black_pawns & adj) : (white_pawns & adj);
-
-                // Enemy pawns behind, beside, or on the same rank as this square
-                // cannot attack it. Only pawns STRICTLY AHEAD (from enemy's
-                // perspective) matter, since pawns capture diagonally forward.
+        // Knight outpost: on relative ranks 4-6 (advanced enemy territory),
+        // not attackable by any enemy pawn now or in the future, with a
+        // graduated bonus depending on whether a friendly pawn supports
+        // (defends) the square. Only enemy pawns on an adjacent file and
+        // strictly ahead of the square could ever attack it.
+        const int rr = rel_rank(sq);
+        if (rr >= 3 && rr <= 5) {
+            const Bitboard enemy_pawns_adj = pawns_[them] & adjacent_files_bb(file_of(sq));
+            if (!(enemy_pawns_adj & forward_ranks_bb(sq, us))) {
+                // The square is safe from pawn attack. Now check if a friendly
+                // pawn supports it (defends it from capture by an enemy minor).
                 //
-                // White knight: only ranks STRICTLY > rank_of(sq) count.
-                //   Edge case: if the knight is on rank 8 (rank_of=7), the
-                //   shift would be 1ULL << 64 which is undefined behavior.
-                //   Guard with explicit zero in that case (no enemy pawns
-                //   above rank 8 exist anyway). Knights occasionally end up
-                //   on rank 8 in endgames so the guard is real, not theoretical.
-                // Black knight: only ranks STRICTLY < rank_of(sq) count.
-                //   Edge case: rank 1 (rank_of=0) yields shift 0 which gives
-                //   mask=0 (no enemy pawns can attack rank 1 anyway, since
-                //   white pawns attack toward higher ranks). No guard needed.
-                Bitboard forward_mask;
-                if (us == WHITE) {
-                    int r = rank_of(sq);
-                    forward_mask = (r >= 7) ? 0ULL
-                                            : ~((1ULL << (8 * (r + 1))) - 1);
-                } else {
-                    forward_mask = ((1ULL << (8 * rank_of(sq))) - 1);
-                }
-
-                if (!(enemy_pawns_adj & forward_mask)) {
-                    // Square is safe from pawn attack. Now check if a friendly
-                    // pawn supports the square (defends it from capture by an
-                    // enemy minor piece).
-                    //
-                    // Trick: the squares from which a friendly pawn would
-                    // defend `sq` are exactly the squares that an enemy pawn
-                    // would attack from `sq`. We use pawn_attack(~us, sq) to
-                    // get those squares, then AND with our pawns.
-                    //
-                    // Example: white knight on e5. Friendly pawns defending
-                    // e5 sit on d4 and f4. Equivalently, a black pawn on e5
-                    // would attack d4 and f4. So pawn_attack(BLACK, e5)
-                    // returns the mask {d4, f4}, and (white_pawns & mask)
-                    // tells us if any friendly pawn supports the knight.
-                    Bitboard our_pawns    = (us == WHITE) ? white_pawns : black_pawns;
-                    Bitboard support_mask = pawn_attack(~us, sq);
-
-                    if (our_pawns & support_mask) {
-                        mg_score += sign * eval_weights[KNIGHT_OUTPOST_START + W_KNIGHT_OUTPOST_SUPPORTED_MG];
-                        eg_score += sign * eval_weights[KNIGHT_OUTPOST_START + W_KNIGHT_OUTPOST_SUPPORTED_EG];
-                    } else {
-                        mg_score += sign * eval_weights[KNIGHT_OUTPOST_START + W_KNIGHT_OUTPOST_REACHABLE_MG];
-                        eg_score += sign * eval_weights[KNIGHT_OUTPOST_START + W_KNIGHT_OUTPOST_REACHABLE_EG];
-                    }
-                }
+                // Trick: the squares from which a friendly pawn would defend
+                // `sq` are exactly the squares that an enemy pawn would attack
+                // from `sq`. pawn_attack(~us, sq) gives those squares; AND with
+                // our pawns tells whether any friendly pawn sits there.
+                //
+                // Example: white knight on e5. Friendly pawns defending e5 sit
+                // on d4 and f4. Equivalently, a black pawn on e5 would attack
+                // d4 and f4, so pawn_attack(BLACK, e5) returns {d4, f4}.
+                if (our_pawns & pawn_attack(~us, sq))
+                    term(us, KNIGHT_OUTPOST_START + W_KNIGHT_OUTPOST_SUPPORTED_MG, 1);
+                else
+                    term(us, KNIGHT_OUTPOST_START + W_KNIGHT_OUTPOST_REACHABLE_MG, 1);
             }
         }
-
-        // ----- BISHOP MOBILITY + PAIR -----
-        Bitboard bishops = board.piece_bb(us, BISHOP);
-
-        // Bishop pair: one-shot bonus when both bishops are still on the board.
-        // The two bishops together control both color complexes, which the
-        // sum of two single-bishop evaluations does not capture.
-        if (popcount(bishops) >= 2) {
-            mg_score += sign * eval_weights[BISHOP_PAIR_START + W_BISHOP_PAIR_MG];
-            eg_score += sign * eval_weights[BISHOP_PAIR_START + W_BISHOP_PAIR_EG];
-        }
-
-        // Per-bishop mobility: count safe squares reachable along diagonals.
-        while (bishops) {
-            Square sq = pop_lsb(bishops);
-            Bitboard batt = bishop_attack(sq, occ);
-            minor_atk[c] |= batt;
-            int moves = popcount(batt & mob_area);
-            mg_score += sign * eval_weights[MOBILITY_START + W_MOBILITY_BISHOP_MG] * moves;
-            eg_score += sign * eval_weights[MOBILITY_START + W_MOBILITY_BISHOP_EG] * moves;
-        }
-
-        // ----- ROOK MOBILITY + FILES + 7TH RANK -----
-        Bitboard rooks = board.piece_bb(us, ROOK);
-        while (rooks) {
-            Square sq = pop_lsb(rooks);
-            Bitboard ratt = rook_attack(sq, occ);
-            rook_atk[c] |= ratt;
-            int moves = popcount(ratt & mob_area);
-            mg_score += sign * eval_weights[MOBILITY_START + W_MOBILITY_ROOK_MG] * moves;
-            eg_score += sign * eval_weights[MOBILITY_START + W_MOBILITY_ROOK_EG] * moves;
-
-            // Open vs semi-open file. We split the file's pawn population into
-            // ours and theirs:
-            //   - no pawns of either color  -> open file        -> larger bonus
-            //   - only enemy pawns          -> semi-open file   -> smaller bonus
-            //   - friendly pawn(s) present  -> closed for us    -> no bonus
-            Bitboard this_file = file_bb(file_of(sq));
-            Bitboard our_pawns_on_file   = (us == WHITE) ? (white_pawns & this_file)
-                                                         : (black_pawns & this_file);
-            Bitboard their_pawns_on_file = (us == WHITE) ? (black_pawns & this_file)
-                                                         : (white_pawns & this_file);
-            if (!our_pawns_on_file) {
-                if (!their_pawns_on_file) {
-                    mg_score += sign * eval_weights[ROOK_BONUSES_START + W_ROOK_OPEN_FILE_MG];
-                    eg_score += sign * eval_weights[ROOK_BONUSES_START + W_ROOK_OPEN_FILE_EG];
-                } else {
-                    mg_score += sign * eval_weights[ROOK_BONUSES_START + W_ROOK_SEMI_OPEN_FILE_MG];
-                    eg_score += sign * eval_weights[ROOK_BONUSES_START + W_ROOK_SEMI_OPEN_FILE_EG];
-                }
-            }
-
-            // Rook on the 7th rank (the rank where the enemy starts its pawns).
-            // For White that is absolute rank 7 (0-indexed 6); for Black it is
-            // absolute rank 2 (0-indexed 1), which mirrors to 6 in our relative
-            // coordinates.
-            int rel_rank_r = (us == WHITE) ? rank_of(sq) : 7 - rank_of(sq);
-            if (rel_rank_r == 6) {
-                mg_score += sign * eval_weights[ROOK_BONUSES_START + W_ROOK_ON_7TH_MG];
-                eg_score += sign * eval_weights[ROOK_BONUSES_START + W_ROOK_ON_7TH_EG];
-            }
-        }
-
-        // ----- QUEEN MOBILITY -----
-        // The queen has only a mobility term here; its placement is handled by
-        // the queen PST and its position-driven value is dominated by raw
-        // material (900 cp) anyway. We compute the attack set as the union of
-        // rook-style and bishop-style attacks (the two halves of queen movement).
-        Bitboard queens = board.piece_bb(us, QUEEN);
-        Bitboard other_atk = 0;
-        while (queens) {
-            Square sq = pop_lsb(queens);
-            Bitboard attacks = bishop_attack(sq, occ) | rook_attack(sq, occ);
-            other_atk |= attacks;
-            int moves = popcount(attacks & mob_area);
-            mg_score += sign * eval_weights[MOBILITY_START + W_MOBILITY_QUEEN_MG] * moves;
-            eg_score += sign * eval_weights[MOBILITY_START + W_MOBILITY_QUEEN_EG] * moves;
-        }
-
-        // Everything this side attacks. The king is not part of any mobility
-        // term, so its attack set is the one lookup added purely for threats.
-        all_atk[c] = pawn_atk[c] | minor_atk[c] | rook_atk[c] | other_atk
-                   | king_attack(board.king_square(us));
     }
 
-    // Threat counts, from the maps the sweep above just built.
-    threat_counts_from_maps(board, pawn_atk, minor_atk, rook_atk, all_atk,
-                            tc_out);
+    // ----- BISHOPS: pair + shared terms + outposts -----
+    Bitboard bishops = board_.piece_bb(us, BISHOP);
 
-    // Raw totals out. The single tapered blend lives in evaluate(),
-    // mirroring score_from_trace().
-    mg_out = mg_score;
-    eg_out = eg_score;
+    // Bishop pair: one-shot bonus when both bishops are still on the board.
+    // The two bishops together control both color complexes, which the sum
+    // of two single-bishop evaluations does not capture.
+    if (popcount(bishops) >= 2)
+        term(us, BISHOP_PAIR_START + W_BISHOP_PAIR_MG, 1);
+
+    while (bishops) {
+        const Square   sq  = pop_lsb(bishops);
+        const Bitboard att = bishop_attack(sq, occ_);
+        piece_attacks(us, KIND_BISHOP, sq, att, mob_area);
+
+        // Bishop outpost (POSITIONAL2 group): the knight outpost's geometry
+        // -- relative ranks 4-6, no enemy pawn on an adjacent file ahead of
+        // it -- with its own pair of tiers, larger when a friendly pawn
+        // supports the square (same support trick as above).
+        const int rr = rel_rank(sq);
+        if (rr >= 3 && rr <= 5) {
+            const Bitboard enemy_pawns_adj = pawns_[them] & adjacent_files_bb(file_of(sq));
+            if (!(enemy_pawns_adj & forward_ranks_bb(sq, us))) {
+                if (our_pawns & pawn_attack(~us, sq))
+                    term(us, POSITIONAL2_START + W_POS2_BOUTPOST_SUPP_MG, 1);
+                else
+                    term(us, POSITIONAL2_START + W_POS2_BOUTPOST_REACH_MG, 1);
+            }
+        }
+    }
+
+    // ----- ROOKS: shared terms + files + 7th rank -----
+    Bitboard rooks = board_.piece_bb(us, ROOK);
+    while (rooks) {
+        const Square   sq  = pop_lsb(rooks);
+        const Bitboard att = rook_attack(sq, occ_);
+        piece_attacks(us, KIND_ROOK, sq, att, mob_area);
+
+        // Open vs semi-open file. We split the file's pawn population into
+        // ours and theirs:
+        //   - no pawns of either color  -> open file        -> larger bonus
+        //   - only enemy pawns          -> semi-open file   -> smaller bonus
+        //   - friendly pawn(s) present  -> closed for us    -> no bonus
+        const Bitboard this_file = file_bb(file_of(sq));
+        if (!(our_pawns & this_file)) {
+            if (!(pawns_[them] & this_file))
+                term(us, ROOK_BONUSES_START + W_ROOK_OPEN_FILE_MG, 1);
+            else
+                term(us, ROOK_BONUSES_START + W_ROOK_SEMI_OPEN_FILE_MG, 1);
+        }
+
+        // Rook on the 7th rank (the rank where the enemy starts its pawns):
+        // relative rank 6, i.e. absolute rank 7 for White and rank 2 for
+        // Black.
+        if (rel_rank(sq) == 6)
+            term(us, ROOK_BONUSES_START + W_ROOK_ON_7TH_MG, 1);
+    }
+
+    // ----- QUEENS: shared terms only -----
+    // The queen attacks along both diagonals and ranks/files, so its attack
+    // set is the union of the bishop-style and rook-style sets.
+    Bitboard queens = board_.piece_bb(us, QUEEN);
+    while (queens) {
+        const Square   sq  = pop_lsb(queens);
+        const Bitboard att = bishop_attack(sq, occ_) | rook_attack(sq, occ_);
+        piece_attacks(us, KIND_QUEEN, sq, att, mob_area);
+    }
 }
 
-// =============================================================================
-// MAIN EVALUATION FUNCTION
-// =============================================================================
-// Returns a static evaluation score for `board`, in centipawns, from the
-// side-to-move's perspective (positive = good for side to move). This is the
-// function called by search at leaf nodes and wherever else a static eval is
-// needed. It is in the hot path -- millions of calls per second during search
-// -- so per-piece work is kept tight (bitboard ops, no allocations, no virtual
-// dispatch).
+// -----------------------------------------------------------------------------
+// King terms: one king's safety, from the maps of the piece sweep
+// -----------------------------------------------------------------------------
+// Three tunable groups score the king of side `us`; all are penalties or
+// bonuses for `us`, added through term() like everything else.
 //
-// Computation order:
-//   1. game_phase()         -- determines the MG/EG blend weight.
-//   2. material + PST loop  -- material (not tuned, phase-independent) goes
-//                              into `additional`; raw PST entries into the
-//                              mg/eg accumulators.
-//   3. king_safety()        -- raw per-king mg/eg into the accumulators.
-//   4. tropism()            -- same.
-//   5. shelter_storm()      -- same.
-//   6. king_safety_v2()     -- same.
-//   7. pawn_structure()     -- raw symmetric W-B mg/eg into the accumulators.
-//   8. positional_eval()    -- same.
-//   9. positional2()        -- same (tempo carries the side-to-move sign).
-//  10. One blend + additional -- the only tapered blend in the eval path,
-//                              the same expression score_from_trace() uses.
-//  11. mopup_eval()         -- only in pawnless decisive endings, post-blend.
-//  12. Sign-flip for side to move.
+// KING SAFETY (KING_SAFETY group). Penalizes a king that has enemy pieces
+// threatening its zone -- the king's square plus the 8 adjacent squares (up
+// to 9 squares in total, fewer on an edge or in a corner).
+//
+//   LINEAR, TUNABLE FORMULATION (Facon 1.6). Earlier versions used a
+//   quadratic penalty, penalty = total_weight^2 * SCALE, where each attacking
+//   piece type added a hand-set weight to total_weight. The quadratic
+//   captured a real effect -- two or three coordinating attackers are far
+//   more dangerous than one -- but it could not be fitted, because the
+//   fitting process optimises a strictly linear model (a w^2 term has a
+//   weight-dependent gradient the fit does not compute). Hand-setting those
+//   constants is exactly what failed at this strength level previously.
+//
+//   The penalty is now a sum of linear terms, each with its own weight:
+//
+//     (a) Per-attacker-type weight: for every enemy piece that attacks the
+//         king zone, add that piece type's weight (knight, bishop, rook,
+//         queen).
+//
+//     (b) Attacker-count bucket: add one weight chosen by how many distinct
+//         pieces attack the zone -- bucket 1, 2, 3, or 4-or-more. Each bucket
+//         is selected by the count, so the fit can make three attackers
+//         cost much more than three times one attacker, recovering the
+//         non-linear "coordination" effect. Crucially the 4+ bucket is a hard
+//         ceiling: there is no way to produce the unbounded penalties that
+//         the old quadratic could (the 1.5 attempt generated thousands of cp
+//         and lost rating). A count of 0 contributes nothing.
+//
+//   A queen is counted as a SINGLE attacker (one piece, one entry in the
+//   count) whose extra danger is expressed by its large per-type weight in
+//   (a). Both families are tapered (MG, EG): king safety is a middlegame
+//   concern, and rather than an endgame early-return, the EG weights are free
+//   to tune toward ~0 while the phase blend fades the term out.
+//
+//   The attackers were counted by the other side's piece sweep, from the same
+//   attack sets that gave their mobility. The weights are stored negative (a
+//   penalty), and term() credits them to `us`: a White king under attack
+//   lowers White's score, a Black one raises White's.
+//
+// PAWN SHELTER / STORM (SHELTER_STORM group). Scores the pawns in front of
+// the king. Two complementary phenomena:
+//
+//   SHELTER: friendly pawns shield the king. For each of the three files
+//     around the king (king file + two adjacent), the friendly pawn NEAREST
+//     the king is the shelter for that file; the closer it is, the safer.
+//
+//   STORM: enemy pawns advancing on the king are a threat. For the same
+//     three files, the enemy pawn MOST ADVANCED toward our king leads the
+//     storm; the closer it is, the more dangerous.
+//
+//   Distance is the rank gap between the relevant pawn and the king,
+//   bucketed {1, 2, 3, 4+} -- the same linear-in-weights bucketing as
+//   tropism, so the fit can give each ring its own value. The king's own
+//   file is scored with its own weights; the two adjacent files share a
+//   second set (the king file is the more critical, but distinguishing both
+//   adjacent files separately would only add weights for little signal). A
+//   file with NO friendly pawn maps SHELTER to the 4+ bucket (an open file in
+//   front of the king is the worst shelter -- a pawn "infinitely far"). A
+//   file with no enemy pawn contributes no STORM term. Files off the board
+//   edge (king on the a- or h-file) are simply skipped. The gap is measured
+//   in absolute ranks, so a pawn behind the king counts like one in front.
+//
+// OPEN FILES and SAFE CHECKS (KING_SAFETY_V2 group).
+//
+//   OPEN FILES: a fully-open file (no pawns) or a semi-open file (no
+//     friendly pawns) running through the king's file or an adjacent file
+//     lets enemy rooks/queens attack the king. Each of the three files is
+//     classified open / semi-open / closed; closed scores nothing. The king's
+//     file has its own weights, the two adjacent files share a set.
+//
+//   SAFE CHECKS: a square from which an enemy piece could give check WITHOUT
+//     being captured -- a checking square the enemy actually attacks that
+//     the defender does NOT cover. The defender's full attack map decides
+//     safety. One penalty per checking piece type for which such a square
+//     exists; a safe queen check is gravest.
+//
+// The three groups coexist and are independent: king safety counts piece
+// attackers on the zone, shelter/storm is the pawn-structure component, and
+// the open files and safe checks are the lines into the king.
+template <typename Recorder>
+void EvalWalk<Recorder>::king_terms(Color us) {
+    const Color  them  = ~us;
+    const Square ksq   = king_sq_[us];
+    const int    kfile = file_of(ksq);
+    const int    krank = rank_of(ksq);
 
-Score evaluate(const Board& board) {
-    int phase_mg = game_phase(board);
-
-    // ---- Accumulators. mg_score / eg_score hold the running White-minus-
-    // Black totals of every TUNED term at its raw middlegame and endgame
-    // poles. `additional` holds the non-tuned, phase-independent terms
-    // (material here, mopup further down) exactly, outside the blend. This
-    // mirrors the EvalTrace decomposition: identical integer totals, one
-    // identical blend, identical additional term -- which is what makes
-    // evaluate() == score_from_trace() hold bit-for-bit by construction.
-    int   mg_score   = 0;
-    int   eg_score   = 0;
-    Score additional = 0;
-
-    // ---- Material + PST. Material is phase-independent and deliberately
-    // not tuned, so it contributes to `additional` (the trace keeps it in
-    // additional_score for the same reason). Raw PST entries go into the
-    // mg/eg poles. White adds with sign +1, Black with -1.
-    for (int pt = PAWN; pt <= KING; pt++) {
-        PieceType piece_type = PieceType(pt);
-
-        Bitboard wb = board.piece_bb(WHITE, piece_type);
-        while (wb) {
-            Square sq = pop_lsb(wb);
-            additional += PIECE_VALUE[pt];
-            mg_score   += pst_mg_value(piece_type, WHITE, sq);
-            eg_score   += pst_eg_value(piece_type, WHITE, sq);
-        }
-
-        Bitboard bb = board.piece_bb(BLACK, piece_type);
-        while (bb) {
-            Square sq = pop_lsb(bb);
-            additional -= PIECE_VALUE[pt];
-            mg_score   -= pst_mg_value(piece_type, BLACK, sq);
-            eg_score   -= pst_eg_value(piece_type, BLACK, sq);
-        }
+    // ----- KING SAFETY: enemy pieces reaching our king zone -----
+    const int* hits = zone_hits_[them];
+    const int  total = hits[KIND_KNIGHT] + hits[KIND_BISHOP]
+                     + hits[KIND_ROOK]   + hits[KIND_QUEEN];
+    // No attackers: no penalty in either phase (also the common case).
+    if (total > 0) {
+        // (a) Per-attacker-type weights, one per attacking piece.
+        for (int kind = 0; kind < NUM_KINDS; kind++)
+            term(us, KS_ATTACKER_SLOT[kind], hits[kind]);
+        // (b) Attacker-count bucket, a single one chosen by the total.
+        term(us, KING_SAFETY_START + count_bucket_offset(total), 1);
     }
 
-    // ---- King safety: raw per-king MG/EG penalties, White minus Black,
-    // straight into the accumulators.
-    int ks_w_mg, ks_w_eg, ks_b_mg, ks_b_eg;
-    king_safety(board, WHITE, ks_w_mg, ks_w_eg);
-    king_safety(board, BLACK, ks_b_mg, ks_b_eg);
-    mg_score += ks_w_mg - ks_b_mg;
-    eg_score += ks_w_eg - ks_b_eg;
+    // ----- SHELTER / STORM and OPEN FILES: the king's file and its two
+    // neighbours -----
+    for (int df = -1; df <= 1; df++) {
+        const int f = kfile + df;
+        if (f < 0 || f > 7) continue;             // off the board edge
+        const bool     king_file = (df == 0);     // else an adjacent file
+        const Bitboard file_mask = file_bb(f);
 
-    // ---- Piece tropism: same pattern.
-    int tr_w_mg, tr_w_eg, tr_b_mg, tr_b_eg;
-    tropism(board, WHITE, tr_w_mg, tr_w_eg);
-    tropism(board, BLACK, tr_b_mg, tr_b_eg);
-    mg_score += tr_w_mg - tr_b_mg;
-    eg_score += tr_w_eg - tr_b_eg;
+        // SHELTER: friendly pawn nearest the king on this file, measured by
+        // the smallest rank gap. Taking the minimum |rank - krank| handles
+        // both colours symmetrically. No friendly pawn -> SS_DIST_NONE ->
+        // the 4+ bucket.
+        Bitboard own_on_file = pawns_[us] & file_mask;
+        int shelter_gap = SS_DIST_NONE;
+        while (own_on_file) {
+            const int gap = std::abs(rank_of(pop_lsb(own_on_file)) - krank);
+            if (gap < shelter_gap) shelter_gap = gap;
+        }
+        term(us, SHELTER_STORM_START
+                 + (king_file ? W_SS_SHELTER_KFILE_D1_MG : W_SS_SHELTER_AFILE_D1_MG)
+                 + shelter_storm_bucket(shelter_gap) * 2, 1);
 
-    // ---- Pawn shelter/storm: same pattern.
-    int ss_w_mg, ss_w_eg, ss_b_mg, ss_b_eg;
-    shelter_storm(board, WHITE, ss_w_mg, ss_w_eg);
-    shelter_storm(board, BLACK, ss_b_mg, ss_b_eg);
-    mg_score += ss_w_mg - ss_b_mg;
-    eg_score += ss_w_eg - ss_b_eg;
+        // STORM: enemy pawn most advanced toward our king on this file, i.e.
+        // the enemy pawn with the smallest rank gap to the king. No enemy
+        // pawn on this file -> no storm term.
+        Bitboard enemy_on_file = pawns_[them] & file_mask;
+        int storm_gap = SS_DIST_NONE;
+        while (enemy_on_file) {
+            const int gap = std::abs(rank_of(pop_lsb(enemy_on_file)) - krank);
+            if (gap < storm_gap) storm_gap = gap;
+        }
+        if (storm_gap != SS_DIST_NONE)
+            term(us, SHELTER_STORM_START
+                     + (king_file ? W_SS_STORM_KFILE_D1_MG : W_SS_STORM_AFILE_D1_MG)
+                     + shelter_storm_bucket(storm_gap) * 2, 1);
 
-    // ---- King safety v2 (open files toward the king + safe checks): same
-    // pattern.
-    int k2_w_mg, k2_w_eg, k2_b_mg, k2_b_eg;
-    king_safety_v2(board, WHITE, k2_w_mg, k2_w_eg);
-    king_safety_v2(board, BLACK, k2_b_mg, k2_b_eg);
-    mg_score += k2_w_mg - k2_b_mg;
-    eg_score += k2_w_eg - k2_b_eg;
-
-    // ---- Pawn structure: raw symmetric W-B totals into the accumulators.
-    int ps_mg, ps_eg;
-    pawn_structure(board, ps_mg, ps_eg);
-    mg_score += ps_mg;
-    eg_score += ps_eg;
-
-    // ---- Positional eval (mobility, files, outposts, etc.): same pattern.
-    int pe_mg, pe_eg;
-    ThreatCounts tc{};
-    positional_eval(board, pe_mg, pe_eg, tc);
-    mg_score += pe_mg;
-    eg_score += pe_eg;
-
-    // ---- Threats (what is attacked, and by what): symmetric W-B counts
-    // gathered by the sweep above, no side-to-move component.
-    int th_mg, th_eg;
-    threats_from_counts(tc, th_mg, th_eg);
-    mg_score += th_mg;
-    eg_score += th_eg;
-
-    // ---- Positional batch (tempo, bishop outpost, passed-pawn refinement):
-    // same pattern. Tempo carries the side-to-move sign internally, which
-    // survives the final sign-flip below.
-    int p2_mg, p2_eg;
-    positional2(board, board.side_to_move, p2_mg, p2_eg);
-    mg_score += p2_mg;
-    eg_score += p2_eg;
-
-    // ---- The single tapered blend, plus the exact non-tuned terms. This is
-    // the same expression score_from_trace() applies to the summed
-    // coefficients, so both paths produce the same integer for every
-    // position. The only integer division in the evaluation path.
-    Score score = Score((mg_score * phase_mg + eg_score * (256 - phase_mg)) / 256)
-                + additional;
-
-    // ---- Mopup: only in pawnless endings where one side has a decisive
-    // material edge. The threshold prevents corner-chasing in unclear or
-    // drawn positions; mopup_eval() also has its own internal guard for
-    // specific drawn material combinations (KB vs K, KN vs K, etc.).
-    bool no_pawns = board.piece_bb(PAWN) == 0;
-    if (no_pawns && std::abs(score) >= MOPUP_THRESHOLD) {
-        Color strong_side = (score > 0) ? WHITE : BLACK;
-        score += mopup_eval(board, strong_side);
+        // OPEN FILES: no pawn at all -> open; enemy pawns only -> semi-open;
+        // a friendly pawn on the file -> closed, no term.
+        const bool no_friendly = !(pawns_[us]   & file_mask);
+        const bool no_enemy    = !(pawns_[them] & file_mask);
+        if (no_friendly && no_enemy)
+            term(us, KING_SAFETY_V2_START
+                     + (king_file ? W_KSV2_OPENFILE_KING_MG : W_KSV2_OPENFILE_ADJ_MG), 1);
+        else if (no_friendly)
+            term(us, KING_SAFETY_V2_START
+                     + (king_file ? W_KSV2_SEMIFILE_KING_MG : W_KSV2_SEMIFILE_ADJ_MG), 1);
     }
 
-    // ---- Endgame scaling: shrink the score toward zero when the material
+    // ----- SAFE CHECKS: checking squares the enemy reaches and we do not
+    // cover -----
+    // A square is safe for the enemy when our side does not attack it (our
+    // full attack map, pawns and king included) and no enemy piece already
+    // stands on it (a piece cannot move onto its own side's piece). Empty
+    // squares and squares holding one of our pieces both qualify: the enemy
+    // piece can move there to give check.
+    const Bitboard safe = ~all_atk_[us] & ~board_.all_pieces(them);
+
+    // Checking-square templates from the king's square: where a piece of each
+    // kind must stand to check this king. A queen checks from both the
+    // bishop-style and the rook-style squares.
+    const Bitboard knight_checks = knight_attack(ksq);
+    const Bitboard bishop_checks = bishop_attack(ksq, occ_);
+    const Bitboard rook_checks   = rook_attack(ksq, occ_);
+
+    // A safe check of a kind exists when a checking square of that kind is
+    // reachable by an enemy piece of that kind (its attack map from the
+    // sweep) and safe.
+    if (knight_checks & atk_[them][KIND_KNIGHT] & safe)
+        term(us, SAFE_CHECK_SLOT[KIND_KNIGHT], 1);
+    if (bishop_checks & atk_[them][KIND_BISHOP] & safe)
+        term(us, SAFE_CHECK_SLOT[KIND_BISHOP], 1);
+    if (rook_checks & atk_[them][KIND_ROOK] & safe)
+        term(us, SAFE_CHECK_SLOT[KIND_ROOK], 1);
+    if ((bishop_checks | rook_checks) & atk_[them][KIND_QUEEN] & safe)
+        term(us, SAFE_CHECK_SLOT[KIND_QUEEN], 1);
+}
+
+// -----------------------------------------------------------------------------
+// Threats (THREAT group)
+// -----------------------------------------------------------------------------
+// What is attacked, and by what. Broken down by attacker type and victim
+// class rather than collapsed into one generic term, because the families
+// mean different things: a pawn hitting a knight usually wins material or a
+// tempo outright, a rook hitting a queen mostly gains time, and a piece that
+// is attacked and undefended is a different problem from one merely attacked.
+//
+// Everything comes from the attack maps the piece sweep built; no attack set
+// is computed here. (A standalone sweep for these maps was measured when the
+// threats were introduced and cost about 10% NPS; reading the maps of the
+// mobility sweep costs a fraction of that.)
+template <typename Recorder>
+void EvalWalk<Recorder>::threats() {
+    // Per-colour victim sets, built once for both sides' turns below.
+    Bitboard minors[2], majors[2], queens[2], loose[2];
+    for (Color c : { WHITE, BLACK }) {
+        queens[c] = board_.piece_bb(c, QUEEN);
+        minors[c] = board_.piece_bb(c, KNIGHT) | board_.piece_bb(c, BISHOP);
+        majors[c] = board_.piece_bb(c, ROOK)   | queens[c];
+        // Material that can actually hang: no pawns (too cheap to matter as
+        // a threat target here) and no king (an attacked king is check).
+        loose[c]  = minors[c] | majors[c];
+    }
+
+    for (Color us : { WHITE, BLACK }) {
+        const Color    them      = ~us;
+        const Bitboard minor_atk = atk_[us][KIND_KNIGHT] | atk_[us][KIND_BISHOP];
+
+        // Our pawns hitting an enemy minor, or an enemy major.
+        term(us, THREAT_START + W_THREAT_PAWN_ON_MINOR_MG,
+             popcount(pawn_atk_[us] & minors[them]));
+        term(us, THREAT_START + W_THREAT_PAWN_ON_MAJOR_MG,
+             popcount(pawn_atk_[us] & majors[them]));
+        // Our minors hitting an enemy major; our rooks hitting an enemy queen.
+        term(us, THREAT_START + W_THREAT_MINOR_ON_MAJOR_MG,
+             popcount(minor_atk & majors[them]));
+        term(us, THREAT_START + W_THREAT_ROOK_ON_QUEEN_MG,
+             popcount(atk_[us][KIND_ROOK] & queens[them]));
+
+        // Hanging: enemy minors and majors we attack and they do not defend.
+        // Pawns and the king are out by construction of loose[] above.
+        term(us, THREAT_START + W_THREAT_HANGING_MG,
+             popcount(loose[them] & all_atk_[us] & ~all_atk_[them]));
+
+        // Pawn pushes that would create a threat: advance one square to an
+        // empty square no enemy pawn attacks, and count the enemy pieces the
+        // pawn would attack from there.
+        Bitboard pushes = (us == WHITE) ? shift_north(pawns_[us])
+                                        : shift_south(pawns_[us]);
+        pushes &= ~occ_;
+        pushes &= ~pawn_atk_[them];
+        term(us, THREAT_START + W_THREAT_PAWN_PUSH_MG,
+             popcount(pawn_attacks_bb(us, pushes) & (minors[them] | majors[them])));
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Tempo and passed-pawn refinements (POSITIONAL2 group)
+// -----------------------------------------------------------------------------
+// The positional batch of 1.6 was built up one feature at a time, each
+// validated by self-play before the next was included. Its bishop outpost is
+// computed in the piece sweep; the rest is here.
+//
+// TEMPO: a bonus for the side to move, the one term that captures who is on
+// move. It is credited to the side to move rather than to a colour, so it
+// carries the side-to-move sign through the White-minus-Black poles and
+// survives the final sign-flip.
+//
+// PASSED-PAWN REFINEMENT: for each passed pawn,
+//   - king proximity: the Chebyshev distance from each king to the pawn,
+//     own king and enemy king summed separately (own near is good, enemy
+//     near is bad; the fit weights it mostly to the endgame);
+//   - blockade: an enemy piece on the stop square neutralizes the pawn, a
+//     minor more effectively than a major (only the first match counts);
+//   - free path: nothing of either colour on the squares ahead, up to and
+//     including the promotion square;
+//   - protection: the pawn is defended by a friendly pawn (the defender
+//     squares are the ones an enemy pawn on the pawn's square would attack,
+//     the same trick as the connected-pawn and outpost tests).
+// All masks and fills, no per-square loops.
+template <typename Recorder>
+void EvalWalk<Recorder>::tempo_and_passers() {
+    term(board_.side_to_move, POSITIONAL2_START + W_POS2_TEMPO_MG, 1);
+
+    for (Color us : { WHITE, BLACK }) {
+        const Color    them         = ~us;
+        const Bitboard enemy_minors = board_.piece_bb(them, KNIGHT) | board_.piece_bb(them, BISHOP);
+        const Bitboard enemy_majors = board_.piece_bb(them, ROOK)   | board_.piece_bb(them, QUEEN);
+
+        Bitboard pawns = pawns_[us];
+        while (pawns) {
+            const Square psq = pop_lsb(pawns);
+            if (!is_passed_pawn(psq, us, pawns_[them])) continue;
+
+            term(us, POSITIONAL2_START + W_POS2_PASSER_OWN_KDIST_MG,
+                 chebyshev_distance(king_sq_[us], psq));
+            term(us, POSITIONAL2_START + W_POS2_PASSER_ENEMY_KDIST_MG,
+                 chebyshev_distance(king_sq_[them], psq));
+
+            // Front span: all squares ahead of the pawn up to (and including)
+            // the promotion square.
+            const Square   stop       = (us == WHITE) ? Square(psq + 8) : Square(psq - 8);
+            const Bitboard stop_bb    = square_bb(stop);
+            const Bitboard front_span = (us == WHITE) ? fill_north_bb(stop_bb)
+                                                      : fill_south_bb(stop_bb);
+
+            // Blockade: enemy piece directly on the stop square.
+            if (stop_bb & enemy_minors)
+                term(us, POSITIONAL2_START + W_POS2_PASSER_BLOCKED_MINOR_MG, 1);
+            else if (stop_bb & enemy_majors)
+                term(us, POSITIONAL2_START + W_POS2_PASSER_BLOCKED_MAJOR_MG, 1);
+            // Free path: nothing (either colour) on the whole front span.
+            if (!(front_span & occ_))
+                term(us, POSITIONAL2_START + W_POS2_PASSER_FREE_PATH_MG, 1);
+            // Protected: a friendly pawn defends the passer's square.
+            if (pawn_attack(them, psq) & pawns_[us])
+                term(us, POSITIONAL2_START + W_POS2_PASSER_PROTECTED_MG, 1);
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// finish: one blend, material, mopup, endgame scale, side to move
+// -----------------------------------------------------------------------------
+template <typename Recorder>
+Score EvalWalk<Recorder>::finish(int phase) {
+    // The single tapered blend, plus the exact material term. This is the
+    // same expression score_from_trace() and score_from_breakdown() apply,
+    // so every path produces the same integer for every position. The only
+    // integer division of the evaluation; it truncates toward zero.
+    Score score = Score((mg_ * phase + eg_ * (256 - phase)) / 256) + material_;
+
+    // Mopup: only in pawnless endings where one side has a decisive material
+    // edge and can force mate (see the mopup notes above). The stronger side
+    // is read off the sign of the score so far.
+    Score       mopup  = 0;
+    MopupStatus status = MopupStatus::APPLIED;
+    if (board_.piece_bb(PAWN) != 0) {
+        status = MopupStatus::PAWNS_ON_BOARD;
+    } else if (std::abs(score) < MOPUP_THRESHOLD) {
+        status = MopupStatus::BELOW_THRESHOLD;
+    } else {
+        const Color strong = (score > 0) ? WHITE : BLACK;
+        if (cannot_force_mate(board_, strong))
+            status = MopupStatus::CANNOT_FORCE_MATE;
+        else
+            mopup = mopup_bonus(board_, strong);
+    }
+    score += mopup;
+    rec_.mopup(mopup, status);
+
+    // Endgame scaling: shrink the score toward zero when the material
     // signature says the position cannot be converted. Multiplicative and
     // never zero, so the ordering between "keep the piece" and "lose it"
     // survives (see SCALE_* in eval.h). The strong side is read off the
-    // sign of the score, the same way mopup picks it just above.
-    int scale = endgame_scale(board, (score > 0) ? WHITE : BLACK);
+    // sign of the score, the same way the mopup decision picks it.
+    const int scale = endgame_scale(board_, (score > 0) ? WHITE : BLACK);
+    rec_.scale(scale);
     if (scale != SCALE_NORMAL)
         score = Score(score * scale / SCALE_NORMAL);
 
-    // ---- Final sign-flip: search expects "good for side to move" sign.
-    return (board.side_to_move == WHITE) ? score : -score;
+    // Final sign-flip: the search expects "good for the side to move".
+    return (board_.side_to_move == WHITE) ? score : -score;
 }
 
 // =============================================================================
-// VERBOSE EVALUATION (debug command)
+// PUBLIC ENTRY POINTS
 // =============================================================================
-// Prints a per-component breakdown of evaluate() to stdout. Reproduces the
-// exact logic of evaluate() but accumulates each component separately so the
-// caller can see which terms contribute to the final score. Output format
-// uses cp units (centipawns) and is from White's perspective until the final
-// "Total (side to move)" line, which is flipped if Black is to move.
-//
-// Used by the UCI "eval" command for debugging evaluation changes. Not in
-// the search hot path -- runs once per command invocation.
 
-// =============================================================================
-// EVAL TRACE
-// =============================================================================
-// trace_evaluate(board, trace) walks the same code as evaluate() but, instead
-// of multiplying counts by weights and accumulating a score, it counts how
-// many times each eval_weights[] slot would have been added. White
-// contributions are recorded positively, Black contributions negatively. The
-// resulting coefficient vector, together with the phase_mg used by the blend
-// and an additional_score scalar covering the non-tuned terms (mopup, king
-// safety, and material -- material is phase-independent and stays out of
-// the tunable array), is enough for an external consumer to reconstruct
-// evaluate(board) bit-for-bit (see score_from_trace below) and to recompute
-// the score under hypothetical alternate weights.
-//
-// What goes where in EvalTrace:
-//
-//   coefficients[i]   = signed count for eval_weights[i]
-//                       (white_count - black_count, summed across the position)
-//   phase_mg          = the blend weight evaluate() used for this position
-//   additional_score  = material + mopup (from White's perspective). King
-//                       safety USED to live here too, but in 1.6 it became a
-//                       tunable group and now contributes via coefficients[]
-//                       like every other tuned term. Material stays here
-//                       (phase-independent, deliberately not tuned).
-//
-// To reconstruct, see score_from_trace().
-//
-// We implement trace_evaluate as a copy of evaluate() with the score updates
-// replaced by coefficient updates. We deliberately do NOT call the helpers
-// pawn_structure() / positional_eval() etc.: they produce weighted MG/EG
-// totals (counts already multiplied by weights), while the trace needs the
-// per-slot counts themselves.
-
-// Helper: bump the MG and EG slots of a feature by `delta`. Used heavily
-// in the trace walk. `mg_idx` is the absolute index in coefficients[] of
-// the MG slot; the EG slot is assumed to be the next index (this matches
-// the layout used by every group in eval_weights[]).
-static inline void bump_mg_eg(EvalTrace& trace, int mg_idx, int delta) {
-    trace.coefficients[mg_idx + 0] += delta;
-    trace.coefficients[mg_idx + 1] += delta;
+// The search's evaluation: the walk with nothing recorded, the pawn
+// structure taken from (and stored in) the caller's context. In the hot path
+// -- millions of calls per second -- so every section works on bitboards,
+// with no allocations and no virtual dispatch.
+Score evaluate(const Board& board, EvalContext& ctx) {
+    NoRecorder rec;
+    EvalWalk<NoRecorder> walk(board, rec);
+    return walk.run(&ctx);
 }
 
+// The coefficient trace: the walk with the counting recorder. The trace is
+// zeroed first so the recorder can simply add; endgame_scale starts at
+// SCALE_NORMAL and is overwritten by the walk with the factor it applies.
 void trace_evaluate(const Board& board, EvalTrace& trace) {
-    // Zero the trace before we start. The coefficient vector is dense, but
-    // most entries will end up zero in any given position; we still need to
-    // initialise to a known state so the consumer can sum cleanly.
     for (int i = 0; i < NUM_WEIGHTS; i++) trace.coefficients[i] = 0;
+    trace.phase_mg         = 0;
     trace.additional_score = 0;
-    trace.phase_mg         = game_phase(board);
-    int phase_mg           = trace.phase_mg;
+    trace.endgame_scale    = SCALE_NORMAL;
 
-    // ---- Material + PST loop. Material contributes to additional_score
-    // (phase-independent, not tunable). PSTs contribute to coefficients
-    // (one slot per square per phase). White adds with +1, Black with -1.
-    for (int pt = PAWN; pt <= KING; pt++) {
-        PieceType piece_type = PieceType(pt);
-
-        Bitboard wb = board.piece_bb(WHITE, piece_type);
-        while (wb) {
-            Square sq = pop_lsb(wb);
-            trace.additional_score += PIECE_VALUE[pt];
-            // PST slots: see the per-piece base offsets in eval.h.
-            // The mirror for Black is handled below by inverting `sq`
-            // through (sq ^ 56) when computing idx.
-            int idx = sq;  // White uses the raw square index.
-            int mg_slot;
-            switch (pt) {
-                case PAWN:   mg_slot = PST_PAWN_START   + idx * 2; break;
-                case KNIGHT: mg_slot = PST_KNIGHT_START + idx * 2; break;
-                case BISHOP: mg_slot = PST_BISHOP_START + idx * 2; break;
-                case ROOK:   mg_slot = PST_ROOK_START   + idx * 2; break;
-                case QUEEN:  mg_slot = PST_QUEEN_START  + idx * 2; break;
-                case KING:   mg_slot = PST_KING_START   + idx * 2; break;
-                default: continue;
-            }
-            bump_mg_eg(trace, mg_slot, +1);
-        }
-
-        Bitboard bb = board.piece_bb(BLACK, piece_type);
-        while (bb) {
-            Square sq = pop_lsb(bb);
-            trace.additional_score -= PIECE_VALUE[pt];
-            int idx = sq ^ 56;  // Mirror for Black.
-            int mg_slot;
-            switch (pt) {
-                case PAWN:   mg_slot = PST_PAWN_START   + idx * 2; break;
-                case KNIGHT: mg_slot = PST_KNIGHT_START + idx * 2; break;
-                case BISHOP: mg_slot = PST_BISHOP_START + idx * 2; break;
-                case ROOK:   mg_slot = PST_ROOK_START   + idx * 2; break;
-                case QUEEN:  mg_slot = PST_QUEEN_START  + idx * 2; break;
-                case KING:   mg_slot = PST_KING_START   + idx * 2; break;
-                default: continue;
-            }
-            bump_mg_eg(trace, mg_slot, -1);
-        }
-    }
-
-    // ---- King safety: tunable in 1.6. Instead of folding a fixed penalty
-    // into additional_score, we record coefficients for the KING_SAFETY group
-    // so the fit can optimise the per-attacker-type weights and the
-    // attacker-count buckets. We MUST use the same counting routine king_safety()
-    // uses (king_zone_attackers) so the traced coefficients reproduce the score
-    // exactly.
-    //
-    // SIGN CONVENTION (subtle -- verified against evaluate()). The king-safety
-    // weights are stored NEGATIVE (a penalty). evaluate() folds White's raw
-    // penalty into mg_score with a +1 multiplier (mg_score += ks_w_mg, which is
-    // negative, lowering White's score) and Black's with -1 (mg_score -= ks_b_mg,
-    // raising the net for White). score_from_trace multiplies coefficient by
-    // weight, so to match evaluate the coefficient for an attack on WHITE's king
-    // must be +1 (giving +1 * negative_weight = the same negative contribution)
-    // and for an attack on BLACK's king must be -1. In other words the sign is
-    // +1 when `us` is White and -1 when `us` is Black -- the OPPOSITE of a naive
-    // "penalty is negative so use -1" reading.
-    for (Color us : {WHITE, BLACK}) {
-        KingZoneAttackers a = king_zone_attackers(board, us);
-        if (a.total == 0) continue;
-        int sign = (us == WHITE) ? +1 : -1;
-
-        // (a) Per-attacker-type counts.
-        bump_mg_eg(trace, KING_SAFETY_START + W_KS_ATTACKER_KNIGHT_MG, sign * a.knight);
-        bump_mg_eg(trace, KING_SAFETY_START + W_KS_ATTACKER_BISHOP_MG, sign * a.bishop);
-        bump_mg_eg(trace, KING_SAFETY_START + W_KS_ATTACKER_ROOK_MG,   sign * a.rook);
-        bump_mg_eg(trace, KING_SAFETY_START + W_KS_ATTACKER_QUEEN_MG,  sign * a.queen);
-
-        // (b) Attacker-count bucket: exactly one bucket gets +/-1.
-        const int bucket = count_bucket_offset(a.total);
-        bump_mg_eg(trace, KING_SAFETY_START + bucket, sign);
-    }
-
-    // ---- Piece tropism: record the (piece, distance-bucket) counts so the
-    // fit optimises the tropism weights. Same shared counting routine
-    // tropism() uses (tropism_counts), so the coefficients reproduce the score
-    // exactly. Tropism is a bonus to `us` (pieces near the enemy king), and
-    // evaluate() folds White's with +1 and Black's with -1; since the weights
-    // are positive, the matching coefficient sign is +1 for White, -1 for Black.
-    for (Color us : {WHITE, BLACK}) {
-        TropismCounts tc = tropism_counts(board, us);
-        int sign = (us == WHITE) ? +1 : -1;
-        for (int pi = 0; pi < 4; pi++) {
-            const int base = pi * 8;
-            for (int b = 0; b < 4; b++) {
-                const int n = tc.c[pi][b];
-                if (n) bump_mg_eg(trace, TROPISM_START + base + b * 2, sign * n);
-            }
-        }
-    }
-
-    // ---- Pawn shelter/storm: record the (category, bucket) counts so the
-    // fit optimises the shelter and storm weights. Same shared counting
-    // routine shelter_storm() uses (shelter_storm_counts), so the coefficients
-    // reproduce the score exactly. Like tropism, evaluate() folds White's
-    // contribution with +1 and Black's with -1, so the matching coefficient
-    // sign is +1 for White and -1 for Black (the weights are free-signed:
-    // shelter likely positive, storm likely negative -- the fit decides).
-    for (Color us : {WHITE, BLACK}) {
-        ShelterStormCounts sc = shelter_storm_counts(board, us);
-        int sign = (us == WHITE) ? +1 : -1;
-        // SHELTER: king file (base 0) then adjacent (base 8).
-        for (int cat = 0; cat < 2; cat++) {
-            const int base = (cat == 0) ? W_SS_SHELTER_KFILE_D1_MG
-                                         : W_SS_SHELTER_AFILE_D1_MG;
-            for (int b = 0; b < 4; b++) {
-                const int n = sc.shelter[cat][b];
-                if (n) bump_mg_eg(trace, SHELTER_STORM_START + base + b * 2, sign * n);
-            }
-        }
-        // STORM: king file (base 16) then adjacent (base 24).
-        for (int cat = 0; cat < 2; cat++) {
-            const int base = (cat == 0) ? W_SS_STORM_KFILE_D1_MG
-                                         : W_SS_STORM_AFILE_D1_MG;
-            for (int b = 0; b < 4; b++) {
-                const int n = sc.storm[cat][b];
-                if (n) bump_mg_eg(trace, SHELTER_STORM_START + base + b * 2, sign * n);
-            }
-        }
-    }
-
-    // ---- King safety v2: open files + safe checks. Same shared counting
-    // routine king_safety_v2() uses, so coefficients reproduce the score. Sign
-    // is +1 for White and -1 for Black (penalties, free-signed weights).
-    for (Color us : {WHITE, BLACK}) {
-        KingSafetyV2Counts c = king_safety_v2_counts(board, us);
-        int sign = (us == WHITE) ? +1 : -1;
-        const int B = KING_SAFETY_V2_START;
-        if (c.open_king) bump_mg_eg(trace, B + W_KSV2_OPENFILE_KING_MG, sign * c.open_king);
-        if (c.open_adj)  bump_mg_eg(trace, B + W_KSV2_OPENFILE_ADJ_MG,  sign * c.open_adj);
-        if (c.semi_king) bump_mg_eg(trace, B + W_KSV2_SEMIFILE_KING_MG, sign * c.semi_king);
-        if (c.semi_adj)  bump_mg_eg(trace, B + W_KSV2_SEMIFILE_ADJ_MG,  sign * c.semi_adj);
-        if (c.safe_n)    bump_mg_eg(trace, B + W_KSV2_SAFECHECK_N_MG,    sign * c.safe_n);
-        if (c.safe_b)    bump_mg_eg(trace, B + W_KSV2_SAFECHECK_B_MG,    sign * c.safe_b);
-        if (c.safe_r)    bump_mg_eg(trace, B + W_KSV2_SAFECHECK_R_MG,    sign * c.safe_r);
-        if (c.safe_q)    bump_mg_eg(trace, B + W_KSV2_SAFECHECK_Q_MG,    sign * c.safe_q);
-    }
-
-    // ---- Positional batch (1.6): tempo carries the side-to-move sign in
-    // perspective-of-White, matching positional2()/evaluate(); it survives the
-    // final flip in score_from_trace().
-    {
-        Positional2Counts c = positional2_counts(board, board.side_to_move);
-        if (c.tempo) bump_mg_eg(trace, POSITIONAL2_START + W_POS2_TEMPO_MG, c.tempo);
-        if (c.boutpost_reach) bump_mg_eg(trace, POSITIONAL2_START + W_POS2_BOUTPOST_REACH_MG, c.boutpost_reach);
-        if (c.boutpost_supp)  bump_mg_eg(trace, POSITIONAL2_START + W_POS2_BOUTPOST_SUPP_MG,  c.boutpost_supp);
-        if (c.passer_own_kdist)   bump_mg_eg(trace, POSITIONAL2_START + W_POS2_PASSER_OWN_KDIST_MG,   c.passer_own_kdist);
-        if (c.passer_enemy_kdist) bump_mg_eg(trace, POSITIONAL2_START + W_POS2_PASSER_ENEMY_KDIST_MG, c.passer_enemy_kdist);
-        if (c.passer_blocked_minor) bump_mg_eg(trace, POSITIONAL2_START + W_POS2_PASSER_BLOCKED_MINOR_MG, c.passer_blocked_minor);
-        if (c.passer_blocked_major) bump_mg_eg(trace, POSITIONAL2_START + W_POS2_PASSER_BLOCKED_MAJOR_MG, c.passer_blocked_major);
-        if (c.passer_free_path)     bump_mg_eg(trace, POSITIONAL2_START + W_POS2_PASSER_FREE_PATH_MG,     c.passer_free_path);
-        if (c.passer_protected)     bump_mg_eg(trace, POSITIONAL2_START + W_POS2_PASSER_PROTECTED_MG,     c.passer_protected);
-    }
-
-    // ---- Pawn structure: walk the same logic as pawn_structure() but
-    // record counts instead of multiplying by weights. We do NOT call
-    // pawn_structure() because it returns a phase-blended score; we need
-    // the raw counts before the blend.
-
-    Bitboard white_pawns = board.piece_bb(WHITE, PAWN);
-    Bitboard black_pawns = board.piece_bb(BLACK, PAWN);
-
-    // Precompute attack spans (same as in pawn_structure()).
-    auto fill_north = [](Bitboard b) -> Bitboard {
-        b |= b << 8; b |= b << 16; b |= b << 32;
-        return b;
-    };
-    auto fill_south = [](Bitboard b) -> Bitboard {
-        b |= b >> 8; b |= b >> 16; b |= b >> 32;
-        return b;
-    };
-    Bitboard white_attack_span = fill_north(pawn_attacks_bb(WHITE, white_pawns));
-    Bitboard black_attack_span = fill_south(pawn_attacks_bb(BLACK, black_pawns));
-
-    for (Color c : {WHITE, BLACK}) {
-        Bitboard our_pawns   = (c == WHITE) ? white_pawns : black_pawns;
-        Bitboard their_pawns = (c == WHITE) ? black_pawns : white_pawns;
-        int sign = (c == WHITE) ? +1 : -1;
-
-        // --- ISOLATED and DOUBLED: loop over files ---
-        for (int f = 0; f < 8; f++) {
-            Bitboard pawns_on_file = our_pawns & file_bb(f);
-            if (!pawns_on_file) continue;
-            int count = popcount(pawns_on_file);
-
-            if (count > 1) {
-                bump_mg_eg(trace, PAWN_STRUCT_START + W_PAWN_DOUBLED_MG,
-                           sign * (count - 1));
-            }
-            if (!(our_pawns & adjacent_files_bb(f))) {
-                bump_mg_eg(trace, PAWN_STRUCT_START + W_PAWN_ISOLATED_MG,
-                           sign * count);
-            }
-        }
-
-        // --- BACKWARD, PASSED, CONNECTED: per-pawn loop ---
-        Bitboard pawns = our_pawns;
-        while (pawns) {
-            Square sq   = pop_lsb(pawns);
-            int    rank = rank_of(sq);
-            Square stop = (c == WHITE) ? Square(sq + 8) : Square(sq - 8);
-
-            // PASSED
-            Bitboard this_front;
-            Bitboard this_attack_forward;
-            if (c == WHITE) {
-                this_front          = fill_north(square_bb(stop));
-                this_attack_forward = fill_north(pawn_attacks_bb(c, square_bb(sq)));
-            } else {
-                this_front          = fill_south(square_bb(stop));
-                this_attack_forward = fill_south(pawn_attacks_bb(c, square_bb(sq)));
-            }
-            bool is_passed = !(their_pawns & (this_front | this_attack_forward));
-            if (is_passed) {
-                int bonus_rank = (c == WHITE) ? rank : (7 - rank);
-                bump_mg_eg(trace, PASSED_BONUS_START + bonus_rank * 2, sign);
-            }
-
-            // BACKWARD (same condition shape as pawn_structure())
-            Bitboard friendly_attack_span = (c == WHITE) ? white_attack_span
-                                                         : black_attack_span;
-            bool stop_attacked_by_enemy = (pawn_attacks_bb(c, square_bb(stop))
-                                           & their_pawns) != 0;
-            bool no_friendly_support    = !(square_bb(sq) & friendly_attack_span);
-            if (stop_attacked_by_enemy && no_friendly_support && !is_passed) {
-                bump_mg_eg(trace, PAWN_STRUCT_START + W_PAWN_BACKWARD_MG, sign);
-            }
-
-            // CONNECTED
-            if (pawn_attacks_bb(~c, square_bb(sq)) & our_pawns) {
-                bump_mg_eg(trace, PAWN_STRUCT_START + W_PAWN_CONNECTED_MG, sign);
-            }
-        }
-    }
-
-    // ---- Positional eval: same pattern. Walk the logic of positional_eval()
-    // but record counts.
-    Bitboard occ                = board.occupancy();
-    Bitboard white_pawn_attacks = pawn_attacks_bb(WHITE, white_pawns);
-    Bitboard black_pawn_attacks = pawn_attacks_bb(BLACK, black_pawns);
-
-    // Threat attack maps, accumulated exactly as positional_eval() does --
-    // the same `|=` lines on the same attack sets this walk already
-    // generates for mobility. Only the accumulation is duplicated; the
-    // counting itself is threat_counts_from_maps(), shared with evaluate().
-    Bitboard t_pawn_atk[2]  = { white_pawn_attacks, black_pawn_attacks };
-    Bitboard t_minor_atk[2] = { 0, 0 };
-    Bitboard t_rook_atk[2]  = { 0, 0 };
-    Bitboard t_all_atk[2]   = { 0, 0 };
-
-    for (int c = WHITE; c <= BLACK; c++) {
-        Color us = Color(c);
-        int sign = (us == WHITE) ? +1 : -1;
-
-        Bitboard our_pieces         = board.by_color[us];
-        Bitboard enemy_pawn_attacks = (us == WHITE) ? black_pawn_attacks
-                                                    : white_pawn_attacks;
-        Bitboard mob_area = ~our_pieces & ~enemy_pawn_attacks;
-
-        // KNIGHT mobility + outpost
-        Bitboard knights = board.piece_bb(us, KNIGHT);
-        while (knights) {
-            Square sq = pop_lsb(knights);
-            Bitboard katt = knight_attack(sq);
-            t_minor_atk[c] |= katt;
-            int moves = popcount(katt & mob_area);
-            bump_mg_eg(trace, MOBILITY_START + W_MOBILITY_KNIGHT_MG, sign * moves);
-
-            int rel_rank = (us == WHITE) ? rank_of(sq) : 7 - rank_of(sq);
-            if (rel_rank >= 3 && rel_rank <= 5) {
-                int f = file_of(sq);
-                Bitboard adj = adjacent_files_bb(f);
-                Bitboard enemy_pawns_adj = (us == WHITE) ? (black_pawns & adj)
-                                                         : (white_pawns & adj);
-                Bitboard forward_mask;
-                if (us == WHITE) {
-                    int r = rank_of(sq);
-                    forward_mask = (r >= 7) ? 0ULL
-                                            : ~((1ULL << (8 * (r + 1))) - 1);
-                } else {
-                    forward_mask = ((1ULL << (8 * rank_of(sq))) - 1);
-                }
-                if (!(enemy_pawns_adj & forward_mask)) {
-                    Bitboard our_pawns    = (us == WHITE) ? white_pawns : black_pawns;
-                    Bitboard support_mask = pawn_attack(~us, sq);
-                    if (our_pawns & support_mask) {
-                        bump_mg_eg(trace,
-                                   KNIGHT_OUTPOST_START + W_KNIGHT_OUTPOST_SUPPORTED_MG,
-                                   sign);
-                    } else {
-                        bump_mg_eg(trace,
-                                   KNIGHT_OUTPOST_START + W_KNIGHT_OUTPOST_REACHABLE_MG,
-                                   sign);
-                    }
-                }
-            }
-        }
-
-        // BISHOP mobility + pair
-        Bitboard bishops = board.piece_bb(us, BISHOP);
-        if (popcount(bishops) >= 2) {
-            bump_mg_eg(trace, BISHOP_PAIR_START + W_BISHOP_PAIR_MG, sign);
-        }
-        while (bishops) {
-            Square sq = pop_lsb(bishops);
-            Bitboard batt = bishop_attack(sq, occ);
-            t_minor_atk[c] |= batt;
-            int moves = popcount(batt & mob_area);
-            bump_mg_eg(trace, MOBILITY_START + W_MOBILITY_BISHOP_MG, sign * moves);
-        }
-
-        // ROOK mobility + files + 7th rank
-        Bitboard rooks = board.piece_bb(us, ROOK);
-        while (rooks) {
-            Square sq = pop_lsb(rooks);
-            Bitboard ratt = rook_attack(sq, occ);
-            t_rook_atk[c] |= ratt;
-            int moves = popcount(ratt & mob_area);
-            bump_mg_eg(trace, MOBILITY_START + W_MOBILITY_ROOK_MG, sign * moves);
-
-            Bitboard this_file = file_bb(file_of(sq));
-            Bitboard our_pawns_on_file   = (us == WHITE) ? (white_pawns & this_file)
-                                                         : (black_pawns & this_file);
-            Bitboard their_pawns_on_file = (us == WHITE) ? (black_pawns & this_file)
-                                                         : (white_pawns & this_file);
-            if (!our_pawns_on_file) {
-                if (!their_pawns_on_file) {
-                    bump_mg_eg(trace,
-                               ROOK_BONUSES_START + W_ROOK_OPEN_FILE_MG, sign);
-                } else {
-                    bump_mg_eg(trace,
-                               ROOK_BONUSES_START + W_ROOK_SEMI_OPEN_FILE_MG, sign);
-                }
-            }
-            int rel_rank_r = (us == WHITE) ? rank_of(sq) : 7 - rank_of(sq);
-            if (rel_rank_r == 6) {
-                bump_mg_eg(trace,
-                           ROOK_BONUSES_START + W_ROOK_ON_7TH_MG, sign);
-            }
-        }
-
-        // QUEEN mobility
-        Bitboard queens = board.piece_bb(us, QUEEN);
-        Bitboard t_other_atk = 0;
-        while (queens) {
-            Square sq = pop_lsb(queens);
-            Bitboard attacks = bishop_attack(sq, occ) | rook_attack(sq, occ);
-            t_other_atk |= attacks;
-            int moves = popcount(attacks & mob_area);
-            bump_mg_eg(trace, MOBILITY_START + W_MOBILITY_QUEEN_MG, sign * moves);
-        }
-
-        t_all_atk[c] = t_pawn_atk[c] | t_minor_atk[c] | t_rook_atk[c]
-                     | t_other_atk | king_attack(board.king_square(us));
-    }
-
-    // ---- Threats: same shared counting function evaluate() uses, so the
-    // two paths cannot drift apart in what a threat means.
-    {
-        ThreatCounts tc{};
-        threat_counts_from_maps(board, t_pawn_atk, t_minor_atk, t_rook_atk,
-                                t_all_atk, tc);
-        if (tc.pawn_on_minor)  bump_mg_eg(trace, THREAT_START + W_THREAT_PAWN_ON_MINOR_MG,  tc.pawn_on_minor);
-        if (tc.pawn_on_major)  bump_mg_eg(trace, THREAT_START + W_THREAT_PAWN_ON_MAJOR_MG,  tc.pawn_on_major);
-        if (tc.minor_on_major) bump_mg_eg(trace, THREAT_START + W_THREAT_MINOR_ON_MAJOR_MG, tc.minor_on_major);
-        if (tc.rook_on_queen)  bump_mg_eg(trace, THREAT_START + W_THREAT_ROOK_ON_QUEEN_MG,  tc.rook_on_queen);
-        if (tc.hanging)        bump_mg_eg(trace, THREAT_START + W_THREAT_HANGING_MG,        tc.hanging);
-        if (tc.pawn_push)      bump_mg_eg(trace, THREAT_START + W_THREAT_PAWN_PUSH_MG,      tc.pawn_push);
-    }
-
-    // ---- Mopup. The activation test in evaluate() looks at the
-    // score-so-far (everything except mopup). We have to reproduce that
-    // test exactly to know whether mopup contributes. We compute the
-    // pre-mopup score from the trace as it stands and apply the same guard.
-    bool no_pawns = board.piece_bb(PAWN) == 0;
-    if (no_pawns) {
-        // Pre-mopup score: same blend evaluate() does, plus additional_score.
-        // We need a temporary blend just to make the mopup decision.
-        int mg_total = 0, eg_total = 0;
-        for (int i = 0; i < NUM_WEIGHTS; i += 2) {
-            mg_total += trace.coefficients[i + 0] * eval_weights[i + 0];
-            eg_total += trace.coefficients[i + 1] * eval_weights[i + 1];
-        }
-        Score pre_mopup = Score((mg_total * phase_mg
-                               + eg_total * (256 - phase_mg)) / 256)
-                        + trace.additional_score;
-        if (std::abs(pre_mopup) >= MOPUP_THRESHOLD) {
-            Color strong_side = (pre_mopup > 0) ? WHITE : BLACK;
-            trace.additional_score += mopup_eval(board, strong_side);
-        }
-    }
-
-    // ---- Endgame scale. evaluate() decides it from the sign of the
-    // complete pre-scale score, so reproduce that score here (mopup
-    // included) and record the factor. Unlike the mopup block above this
-    // runs for every position, since opposite-coloured-bishop endings have
-    // pawns on the board.
-    {
-        int mg_total = 0, eg_total = 0;
-        for (int i = 0; i < NUM_WEIGHTS; i += 2) {
-            mg_total += trace.coefficients[i + 0] * eval_weights[i + 0];
-            eg_total += trace.coefficients[i + 1] * eval_weights[i + 1];
-        }
-        Score pre_scale = Score((mg_total * phase_mg
-                               + eg_total * (256 - phase_mg)) / 256)
-                        + trace.additional_score;
-        trace.endgame_scale =
-            endgame_scale(board, (pre_scale > 0) ? WHITE : BLACK);
-    }
+    TraceRecorder rec{ trace };
+    EvalWalk<TraceRecorder> walk(board, rec);
+    walk.run(nullptr);  // the score itself is not needed: the trace is the output
 }
 
 // score_from_trace: reconstructs the score evaluate() would produce, given a
@@ -2771,12 +1901,12 @@ void trace_evaluate(const Board& board, EvalTrace& trace) {
 // can plug in alternate weights (the whole point of tracing).
 //
 // Sums MG slots together, EG slots together, applies the phase blend, adds
-// the additional_score, and finally flips sign for Black to match evaluate()'s
-// side-to-move convention.
+// the additional_score, applies the recorded endgame scale, and finally flips
+// sign for Black to match evaluate()'s side-to-move convention.
 //
-// Layout reminder: in every WeightGroup, MG slots are at even local offsets
-// and EG slots at odd local offsets. Because group base indices are all even
-// (see the enum in eval.h), absolute even indices are MG and absolute odd
+// Layout reminder: in every group, MG slots are at even local offsets and EG
+// slots at odd local offsets. Because group base indices are all even (see
+// WEIGHT_GROUPS in eval.h), absolute even indices are MG and absolute odd
 // indices are EG. We rely on that here.
 Score score_from_trace(const EvalTrace& trace,
                        const int*       weights,
@@ -2795,207 +1925,35 @@ Score score_from_trace(const EvalTrace& trace,
     return (side_to_move == WHITE) ? from_white : -from_white;
 }
 
-void evaluate_verbose(const Board& board) {
-    int   phase_mg = game_phase(board);
+// The "eval" breakdown: the walk with the per-group, per-side recorder.
+// `out` is reset to all zeros first (mopup 0, status APPLIED, material and
+// poles 0) so the recorder can simply add; the walk then sets the phase, the
+// mopup decision and the scale factor.
+void breakdown_evaluate(const Board& board, EvalBreakdown& out) {
+    out = EvalBreakdown{};
+    BreakdownRecorder rec{ out };
+    EvalWalk<BreakdownRecorder> walk(board, rec);
+    walk.run(nullptr);  // the printout recomputes the total from `out`
+}
 
-    // Material is phase-independent (KING_VALUE is 0 anyway). We display per
-    // side and as a difference, just like the previous version.
-    Score material_w  = 0, material_b  = 0;
-
-    // For the displayed "PST" row we still want a single blended number per
-    // side. Since pst_mg_value() and pst_eg_value() now return raw entries,
-    // we accumulate raw mg/eg totals per side and blend them once per side
-    // for display. The total at the bottom uses the real evaluate() shape
-    // (one global blend of (W - B) at the end), so the displayed PST rows
-    // are informational -- they may differ from the contribution to the
-    // total by a few cp once tuning pulls MG and EG apart, but for the
-    // initial 1.6 state where MG == EG they are bit-identical.
-    int pst_mg_w = 0, pst_eg_w = 0;
-    int pst_mg_b = 0, pst_eg_b = 0;
-
-    for (int pt = PAWN; pt <= KING; pt++) {
-        PieceType piece_type = PieceType(pt);
-
-        Bitboard wb = board.piece_bb(WHITE, piece_type);
-        while (wb) {
-            Square sq    = pop_lsb(wb);
-            material_w  += PIECE_VALUE[pt];
-            pst_mg_w    += pst_mg_value(piece_type, WHITE, sq);
-            pst_eg_w    += pst_eg_value(piece_type, WHITE, sq);
-        }
-
-        Bitboard bb = board.piece_bb(BLACK, piece_type);
-        while (bb) {
-            Square sq    = pop_lsb(bb);
-            material_b  += PIECE_VALUE[pt];
-            pst_mg_b    += pst_mg_value(piece_type, BLACK, sq);
-            pst_eg_b    += pst_eg_value(piece_type, BLACK, sq);
-        }
+// score_from_breakdown: the total a breakdown adds up to, by evaluate()'s
+// own expression -- the White-minus-Black group poles summed and blended
+// once, plus the exact material and mopup terms, then the endgame scale and
+// the side-to-move sign. Computed from the recorded values only, so the
+// "eval" command's check compares two independent numbers: this one, and
+// evaluate() through the pawn cache.
+Score score_from_breakdown(const EvalBreakdown& b, Color side_to_move) {
+    int mg_total = 0;
+    int eg_total = 0;
+    for (int g = 0; g < NUM_WEIGHT_GROUPS; g++) {
+        mg_total += b.mg[g][WHITE] - b.mg[g][BLACK];
+        eg_total += b.eg[g][WHITE] - b.eg[g][BLACK];
     }
-
-    // Per-side blended PST for display rows.
-    Score pst_w = Score((pst_mg_w * phase_mg + pst_eg_w * (256 - phase_mg)) / 256);
-    Score pst_b = Score((pst_mg_b * phase_mg + pst_eg_b * (256 - phase_mg)) / 256);
-
-    // King safety per side. Raw MG/EG from the helper; blended locally for
-    // the display rows (the helpers no longer blend -- the single blend in
-    // the eval path lives in evaluate()).
-    int ks_vw_mg, ks_vw_eg, ks_vb_mg, ks_vb_eg;
-    king_safety(board, WHITE, ks_vw_mg, ks_vw_eg);
-    king_safety(board, BLACK, ks_vb_mg, ks_vb_eg);
-    Score king_safety_w = Score((ks_vw_mg * phase_mg + ks_vw_eg * (256 - phase_mg)) / 256);
-    Score king_safety_b = Score((ks_vb_mg * phase_mg + ks_vb_eg * (256 - phase_mg)) / 256);
-
-    // Tropism, shelter/storm and king safety v2 per side: raw MG/EG from the
-    // helpers, blended locally for the display rows.
-    int tr_vw_mg, tr_vw_eg, tr_vb_mg, tr_vb_eg;
-    tropism(board, WHITE, tr_vw_mg, tr_vw_eg);
-    tropism(board, BLACK, tr_vb_mg, tr_vb_eg);
-    Score tropism_w = Score((tr_vw_mg * phase_mg + tr_vw_eg * (256 - phase_mg)) / 256);
-    Score tropism_b = Score((tr_vb_mg * phase_mg + tr_vb_eg * (256 - phase_mg)) / 256);
-
-    int ss_vw_mg, ss_vw_eg, ss_vb_mg, ss_vb_eg;
-    shelter_storm(board, WHITE, ss_vw_mg, ss_vw_eg);
-    shelter_storm(board, BLACK, ss_vb_mg, ss_vb_eg);
-    Score shelter_w = Score((ss_vw_mg * phase_mg + ss_vw_eg * (256 - phase_mg)) / 256);
-    Score shelter_b = Score((ss_vb_mg * phase_mg + ss_vb_eg * (256 - phase_mg)) / 256);
-
-    int k2_vw_mg, k2_vw_eg, k2_vb_mg, k2_vb_eg;
-    king_safety_v2(board, WHITE, k2_vw_mg, k2_vw_eg);
-    king_safety_v2(board, BLACK, k2_vb_mg, k2_vb_eg);
-    Score ksv2_w = Score((k2_vw_mg * phase_mg + k2_vw_eg * (256 - phase_mg)) / 256);
-    Score ksv2_b = Score((k2_vb_mg * phase_mg + k2_vb_eg * (256 - phase_mg)) / 256);
-
-    // Pawn structure / positional / positional2: raw symmetric W-B totals,
-    // blended locally for the display rows.
-    int ps_v_mg, ps_v_eg;
-    pawn_structure(board, ps_v_mg, ps_v_eg);
-    Score pawn_struct = Score((ps_v_mg * phase_mg + ps_v_eg * (256 - phase_mg)) / 256);
-
-    int pe_v_mg, pe_v_eg;
-    ThreatCounts tc_v{};
-    positional_eval(board, pe_v_mg, pe_v_eg, tc_v);
-    Score positional = Score((pe_v_mg * phase_mg + pe_v_eg * (256 - phase_mg)) / 256);
-
-    int p2v_mg, p2v_eg;
-    positional2(board, board.side_to_move, p2v_mg, p2v_eg);
-    Score positional2_s = Score((p2v_mg * phase_mg + p2v_eg * (256 - phase_mg)) / 256);
-
-    // Real total = exactly what evaluate() computes: every tuned raw MG/EG
-    // total into one blend, material exact outside it. Bit-identical to
-    // evaluate() by construction (the displayed per-side blends above are
-    // informational and round independently).
-    int mg_total = (pst_mg_w - pst_mg_b)
-                 + (ks_vw_mg - ks_vb_mg) + (k2_vw_mg - k2_vb_mg)
-                 + (tr_vw_mg - tr_vb_mg) + (ss_vw_mg - ss_vb_mg)
-                 + ps_v_mg + pe_v_mg + p2v_mg;
-    int eg_total = (pst_eg_w - pst_eg_b)
-                 + (ks_vw_eg - ks_vb_eg) + (k2_vw_eg - k2_vb_eg)
-                 + (tr_vw_eg - tr_vb_eg) + (ss_vw_eg - ss_vb_eg)
-                 + ps_v_eg + pe_v_eg + p2v_eg;
-
-    // Partial total = everything except mopup. Used to replicate the mopup
-    // activation test from evaluate() (which uses the score-so-far).
-    Score partial = Score((mg_total * phase_mg
-                         + eg_total * (256 - phase_mg)) / 256)
-                  + Score(material_w - material_b);
-
-    Score mopup = 0;
-    bool no_pawns = board.piece_bb(PAWN) == 0;
-    if (no_pawns && std::abs(partial) >= MOPUP_THRESHOLD) {
-        Color strong_side = (partial > 0) ? WHITE : BLACK;
-        mopup = mopup_eval(board, strong_side);
-    }
-
-    // Endgame scaling, mirroring evaluate(). Displayed as its own row below
-    // so the "eval" command shows a scaled ending for what it is instead of
-    // silently reporting a number the search never sees.
-    Score pre_scale  = partial + mopup;
-    int   eg_scale   = endgame_scale(board, (pre_scale > 0) ? WHITE : BLACK);
-    Score total_white_pov = (eg_scale != SCALE_NORMAL)
-                          ? Score(pre_scale * eg_scale / SCALE_NORMAL)
-                          : pre_scale;
-    Score total_stm = (board.side_to_move == WHITE) ? total_white_pov : -total_white_pov;
-
-    // Determine why mopup was skipped (if it was), so we can show an accurate
-    // label. There are three reasons mopup can be 0:
-    //   1. Pawns are present on the board (mopup only applies to pawnless endings).
-    //   2. The partial score does not exceed MOPUP_THRESHOLD (no material edge).
-    //   3. mopup_eval was called but returned 0 due to its insufficient-material
-    //      guard (e.g. KB vs K, KN vs K, KNN vs K, KBB same-color vs K).
-    // Cases 1 and 2 are detected directly. Case 3 we detect by replicating the
-    // guard logic from mopup_eval here (small duplication, but keeps the hot
-    // path untouched).
-    bool mopup_drawn_material = false;
-    if (mopup == 0 && no_pawns && std::abs(partial) >= MOPUP_THRESHOLD) {
-        Color strong_side = (partial > 0) ? WHITE : BLACK;
-        Bitboard strong_pieces = board.all_pieces(strong_side);
-        int strong_count = popcount(strong_pieces);
-        if (strong_count == 2) {
-            if (board.piece_bb(strong_side, BISHOP) || board.piece_bb(strong_side, KNIGHT))
-                mopup_drawn_material = true;
-        }
-        else if (strong_count == 3) {
-            Bitboard knights = board.piece_bb(strong_side, KNIGHT);
-            Bitboard bishops = board.piece_bb(strong_side, BISHOP);
-            Bitboard rooks   = board.piece_bb(strong_side, ROOK);
-            Bitboard queens  = board.piece_bb(strong_side, QUEEN);
-            if (popcount(knights) == 2 && bishops == 0 && rooks == 0 && queens == 0)
-                mopup_drawn_material = true;
-            else if (popcount(bishops) == 2 && knights == 0 && rooks == 0 && queens == 0) {
-                Bitboard b_copy = bishops;
-                Square s1 = pop_lsb(b_copy);
-                Square s2 = pop_lsb(b_copy);
-                int parity1 = (file_of(s1) + rank_of(s1)) & 1;
-                int parity2 = (file_of(s2) + rank_of(s2)) & 1;
-                if (parity1 == parity2) mopup_drawn_material = true;
-            }
-        }
-    }
-
-    std::cout << "Static evaluation (cp = centipawns, +ve favors White unless noted):\n";
-    std::cout << "  game phase (0 = bare kings, 256 = full non-pawn material): " << phase_mg << "\n";
-    std::cout << "\n";
-    std::cout << "                         White       Black       Diff (W - B)\n";
-    std::cout << "  Material:           "
-              << std::setw(6) << material_w << "      "
-              << std::setw(6) << material_b << "      "
-              << std::setw(6) << (material_w - material_b) << "\n";
-    std::cout << "  PST:                "
-              << std::setw(6) << pst_w << "      "
-              << std::setw(6) << pst_b << "      "
-              << std::setw(6) << (pst_w - pst_b) << "\n";
-    std::cout << "  King safety:        "
-              << std::setw(6) << king_safety_w << "      "
-              << std::setw(6) << king_safety_b << "      "
-              << std::setw(6) << (king_safety_w - king_safety_b) << "\n";
-    std::cout << "  King safety v2:     "
-              << std::setw(6) << ksv2_w << "      "
-              << std::setw(6) << ksv2_b << "      "
-              << std::setw(6) << (ksv2_w - ksv2_b) << "\n";
-    std::cout << "  Tropism:            "
-              << std::setw(6) << tropism_w << "      "
-              << std::setw(6) << tropism_b << "      "
-              << std::setw(6) << (tropism_w - tropism_b) << "\n";
-    std::cout << "  Shelter/storm:      "
-              << std::setw(6) << shelter_w << "      "
-              << std::setw(6) << shelter_b << "      "
-              << std::setw(6) << (shelter_w - shelter_b) << "\n";
-    std::cout << "\n";
-    std::cout << "  Pawn structure (W-B perspective):  " << std::setw(6) << pawn_struct << "\n";
-    std::cout << "  Positional     (W-B perspective):  " << std::setw(6) << positional << "\n";
-    std::cout << "  Positional2    (1.6 batch, stm):   " << std::setw(6) << positional2_s << "\n";
-    std::cout << "  Mopup          (W-B perspective):  " << std::setw(6) << mopup;
-    if (mopup == 0) {
-        if      (!no_pawns)            std::cout << "  (skipped: pawns present)";
-        else if (mopup_drawn_material) std::cout << "  (skipped: insufficient material in mopup)";
-        else                           std::cout << "  (skipped: |partial| below threshold)";
-    }
-    std::cout << "\n";
-    std::cout << "\n";
-    std::cout << "  Total (White's perspective):       " << std::setw(6) << total_white_pov << "\n";
-    std::cout << "  Total (side to move = "
-              << (board.side_to_move == WHITE ? "White" : "Black") << "):       "
-              << std::setw(6) << total_stm << "\n";
-    std::cout << std::flush;
+    Score from_white = Score((mg_total * b.phase_mg
+                            + eg_total * (256 - b.phase_mg)) / 256)
+                     + (b.material[WHITE] - b.material[BLACK])
+                     + b.mopup;
+    if (b.endgame_scale != SCALE_NORMAL)
+        from_white = Score(from_white * b.endgame_scale / SCALE_NORMAL);
+    return (side_to_move == WHITE) ? from_white : -from_white;
 }

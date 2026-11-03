@@ -1,7 +1,102 @@
 # Changelog
-<!-- Last modified: 2026-10-04 00:08 -->
+<!-- Last modified: 2026-11-03 13:20 -->
 
 All notable changes to Facon will be documented here.
+
+---
+
+## [1.8] "Cabo" -- 2026-11-03
+
+The search release. It fixes every bug a full audit of 1.7 found, makes
+the engine about 70% faster before touching the search, rebuilds the
+search, and adds parallel search and endgame tablebases. The evaluation
+is 1.7's, term by term and weight by weight. Approximately **+300 Elo
+over 1.7**; direct self-play vs 1.7: **+346.7 Elo** (n=10000, +/- 7.3)
+at 10+0.1.
+
+Every change was added one at a time and validated by self-play against
+the previous accepted build before the next was included. Three long
+checkpoint matches against 1.7 kept the accumulated total honest along
+the way: +135.3 (n=10000) after the speed and correctness phases, +189.0
+(n=3220) and +219.6 (n=8120) during the search work. The changes that
+measured negative or neutral are listed at the end of this section.
+
+### Robustness
+
+- **`go` followed by `stop`** (`timeman.cpp`): with a clock, a `stop` sent right after `go` was ignored until the hard time limit. Fixed.
+- **`position` is validated and atomic** (`board.cpp`, `board.h`, `uci.cpp`): a malformed FEN, or one describing a position the engine cannot search safely, and an illegal move in the move list leave the previous position untouched and say why (`info string FEN invalid (<reason>), position unchanged`, `info string move <m> illegal, position unchanged`). Previously the FEN was not validated, and an illegal move was skipped while the moves after it were applied with the wrong side to move.
+- **Clocks** (`uci.cpp`, `timeman.h`, `timeman.cpp`): times are 64-bit and parsed with saturating arithmetic, so clocks beyond 24 days parse and the time allocation no longer overflows past 12.4 days; a clock at zero or below is a clock, where it used to read as no clock at all; out-of-range values are clamped and reported.
+- **`go movetime`** uses the time requested: no extensions and no early stops, except on a found mate or a single legal move.
+- **`go nodes N`** is parsed and enforced, at every node with one thread.
+- **`go infinite`** holds `bestmove` until `stop` or `quit`, even when the search ends on its own (a single legal move, a mate in one).
+- **End of input during a search** stops it cleanly; a blank line with a CRLF ending no longer triggers a second `bestmove`; the usage text names the binary actually built.
+- **`Hash`** (`tt.h`, `tt.cpp`, `uci.cpp`): the table gets exactly the size requested, up to 64 TiB (67108864 MB). The cap to the available RAM, which made a re-sent value oscillate, and the halving on allocation failure are gone: if the system refuses the memory, the engine says so and exits. A change of size, and `ucinewgame`, clear the table at the next `isready`, shared among the search threads.
+
+### Speed
+
+- **One evaluation walk** (`eval.cpp`, `eval.h`): `evaluate()`, the `trace` decomposition and the `eval` breakdown are now one walk instead of three hand-kept copies, and every piece's attack set is computed once and shared by mobility, threats, king safety, tropism and the bishop outpost. Bench signature unchanged; +17.3% NPS, **about +41 Elo** (n=1296).
+- **Incremental material and piece-square sums** (`board.h`, `board.cpp`, `eval.cpp`): kept up to date by the same code that maintains the hash keys, instead of a loop over every piece at each evaluation. Bench signature unchanged; +4.7% NPS.
+- **Per-thread search state** (`search.h`, `search.cpp`): the search is split into a worker that owns its tables and stacks and a pool that owns the workers -- the ground parallel search builds on. Bench signature unchanged.
+- **Staged move generation** (`movegen.h`, `movegen.cpp`, `movepick.h`, `movepick.cpp`, `search.cpp`): the transposition table is probed before any move is generated, and a move picker hands the search its moves stage by stage -- the table's move, good captures, killers, countermove, quiet moves, bad captures, underpromotions -- generating each stage only when the search reaches it. +41.6% NPS, +71.6% over 1.7 with the steps above; **about +76 Elo** (n=728).
+
+### Search -- correctness
+
+- **En passant square only when a capture is legal** (`board.cpp`, `board.h`): set, and hashed, only when the side to move has a legal en passant capture. Previously every double pawn push set it, so a position could hash two ways and a repetition through such a push went undetected. **About +10 Elo** (n=4000).
+- **Quiescence in check** (`search.cpp`): a side in check cannot stand pat; quiescence now searches every legal evasion, quiet ones included, and scores a side without one as mated. **About +12 Elo** (n=4600).
+- **Checks in futility and late move pruning** (`movegen.h`, `movegen.cpp`, `search.cpp`): a complete `gives_check()` -- direct, discovered, castling and en passant checks -- answers without making the move; futility pruning never prunes a move that gives check, and late move pruning spares them at the last ply. Measured slightly negative (-6.9, n=4300), and kept: pruning the checks again measured worse later (-9.0).
+- **The static evaluation clamped below the mate and tablebase scores** (`search.h`, `search.cpp`): every evaluation the search uses passes through one function. A scaling of the evaluation by the 50-move counter was added with it (neutral, n=4000) and later removed, after it measured worse in games that reach a high counter (+7.9 without it, n=1536, games started from positions with a high half-move counter).
+
+### Search -- transposition table
+
+- **Buckets** (`tt.h`, `tt.cpp`): four 16-byte entries in one 64-byte cache line, aligned to it, so a probe costs one memory access. Each entry stores its full key XOR its data, read and written as relaxed atomics, so an entry two threads wrote at once never passes for valid. The bucket of a key is chosen by a 128-bit multiply-shift, so the table can have any size; replacement within the bucket weighs depth against age; on Linux the table sits on 2 MB boundaries with huge pages requested. **About +11 Elo** (n=5164).
+- **Quiescence on the transposition table** (`search.cpp`): quiescence probes and stores entries of its own, and returns fail-soft scores. **About +32 Elo** (n=1600).
+
+### Search -- tree shape
+
+- **Principal variation search** (`search.cpp`, `search.h`): a node with an open window searches its first move with it and every other move with a zero window first, re-searching with the open window only a move that beats alpha. Reverse futility, null-move pruning, razoring, ProbCut and late move pruning run only off the principal variation; internal iterative reductions apply at expected cut nodes too. **About +32 Elo** (n=1674). Both forms tried in 1.7 had measured negative; neither kept reverse futility and the null move off the principal variation, nor reduced at expected cut nodes.
+- **Null-move pruning** (`search.cpp`, `search.h`): runs only with the static evaluation at or above beta, and reduces by 3 + depth/4 + min(3, (eval - beta)/200) plies beyond the move. **About +15 Elo** (n=3690).
+- **Late move reductions** (`search.cpp`, `search.h`): reductions from a logarithmic table, int(0.5 + ln(depth) * ln(move) / 2.25), adjusted by a ply each for principal-variation and expected cut nodes, killers and countermove, checks and improvement, and up to two plies either way by the move's history; a reduced move that beats alpha is searched again one ply deeper or shallower depending on its margin. **About +18 Elo** (n=2834).
+- **Futility pruning** (`search.cpp`, `search.h`): extended from depth 2 to depth 10, with a margin of 50 plus 60 per ply (60 more when improving). **About +14 Elo** (n=3582).
+- **Late move reductions in check, aspiration after a score of 0, interrupted iterations** (`search.cpp`, `search.h`): quiet evasions are reduced like any quiet move; the aspiration window is used after a previous score of 0 too; and when the search stops inside an iteration where a root move already proved better than the last completed iteration's best, that move is played, reported with its score marked `lowerbound`. **About +20 Elo** (n=2542).
+
+### Search -- learning
+
+- **Correction history** (`search.cpp`, `search.h`, `board.h`, `board.cpp`): seven tables learn how far the static evaluation misses what the search finds, and correct it: five indexed by keys over classes of pieces -- the pawns, the minor pieces, the major pieces, each side's non-pawn pieces -- and two by the last two moves. Applied in the main search and to quiescence's stand pat; trained with a gravity update scaled by depth. **About +85 Elo** (n=2000), the largest single gain of the release. In 1.7 a pawn-only form never separated from zero; on 1.8's search, where the static evaluation decides far more, it pays.
+- **Butterfly history across searches** (`search.cpp`, `search.h`): halved at each new search instead of cleared, and cleared with each new game; a cutoff now moves the history entries, butterfly and continuation alike, by 16 x depth^2 (capped), where the step was depth^2. **About +26 Elo** (n=2824).
+
+### Parallel search
+
+- **Lazy SMP** (`search.cpp`, `search.h`, `main.cpp`, `uci.cpp`): a new `Threads` option, 1 to 1024. Helper threads run the same iterative deepening on the shared transposition table, each with its own move-ordering tables; the main thread decides the output, the time and the end. Four threads search about 3.96 times as many nodes per second as one on the developer's machine. With one thread the search is unchanged, node for node.
+- **The move chosen by a vote** (`search.cpp`, `search.h`): each thread's last completed iteration votes for its move, weighted by score and depth; a proven win decides alone. When the vote picks a helper's move, an `info string` says so.
+- **Shared correction history** (`search.cpp`, `search.h`): the position tables of the correction history are one copy that every thread trains and reads, in a block of their own. **About +11 Elo** with two threads (n=4880).
+
+### Endgame tablebases
+
+- **Syzygy tablebases** (`syzygy.h`, `syzygy.cpp`, `src/pyrrhic/`, `CMakeLists.txt`): read through Pyrrhic, Andrew Grant's probing library (MIT license, kept in `src/pyrrhic/` with its license, unmodified except its configuration header). New options `SyzygyPath`, `SyzygyProbeDepth` and `SyzygyProbeLimit`; up to 7-man tables. The search probes win/draw/loss right after a capture or a pawn move, and scores a proven win in a band of its own just below the mates. Info lines report `tbhits`. **About +16 Elo** with two threads (n=2520).
+- **The root ranked by the tables** (`syzygy.cpp`, `search.cpp`, `board.h`, `board.cpp`): when the tables hold the root, its moves are ranked by distance to zeroing (or by win/draw/loss when a distance table is missing), taking the half-move clock and any repetition into account, and every thread searches only the best-ranked moves; the scores shown are the tables' verdict, unless the search finds a mate. In 80 positions where the win only just fits the 50-move rule, 1.8 won all 80; without the ranking, none.
+
+### Commands and output
+
+- **`bench`** (`uci.cpp`, `main.cpp`): default depth 25, since depth 18 now takes only a few hundred milliseconds on some positions; a second number gives the threads (`bench 25 4`), to measure scaling.
+- **Search output**: the summary of an interrupted iteration gives the score of the move played ("-12cp or better") instead of the completed iteration's.
+
+### Documentation
+
+- **v1.2 and v1.7 documentation corrected** (`docs/v1.2.md`, `docs/v1.7.md`): both pointed to a gauntlet results file that is not part of the repository. The v1.7 reference now gives the Gauntlet 5 result it was waiting for: 469.0/1040 (45.1%), Ordo ~2935.
+
+### Attempted and not shipped
+
+Each of these was implemented in full, measured, and dropped.
+
+- **SEE pruning** in the main search: skipping quiet moves and bad captures whose exchange loses too much. Neutral over 8,160 games (-1.0) and 8% slower.
+- **A correction to the singular-extension verification**: with only the excluded move legal, the verification out of check scores a stalemate. Fixing it measured -3.3 over 9,308 games; it is left as it was, to be measured again.
+- **Check extension near the horizon only**: 38% fewer nodes, but neutral at 10+0.1 (0.0 over 2,000 games); the extension stays at every depth. Double extensions measured negative and the negative extension neutral.
+- **Screened at short time controls and dropped**: capture history (two orderings), history pruning, two-ply continuation history, continuation history updated after re-searches, countermoves kept for the whole game, multicut, mate distance pruning, quiet checks in quiescence, and noisy late move reductions.
+
+### Known limitations
+
+- **Strength with several threads is not yet rated**: every figure above is single-threaded except where stated; the two-thread measurements were taken against the previous build, not against 1.7.
+- **The time allocation is 1.7's**: at very long time controls it can spend a large share of the clock on the opening moves. A review is planned for the next version.
 
 ---
 

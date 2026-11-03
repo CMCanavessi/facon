@@ -1,5 +1,5 @@
 // =============================================================================
-// Last modified: 2026-06-06 16:05
+// Last modified: 2026-10-04 22:12
 // bitboard.cpp -- Bitboard initialization and attack table generation
 //
 // At startup, init_bitboards() fills every attack table used by the engine.
@@ -24,6 +24,15 @@
 //     not compiled into the normal build.
 //   - Comment audit pass: non-ASCII punctuation in comments replaced with ASCII
 //     equivalents for portability. No functional changes.
+//
+// Facon 1.8 -- Cabo
+//   - Debug-build checks on the magic attack tables: filling a slot that
+//     already holds a different attack set (a destructive collision, i.e. a
+//     magic that does not work for its mask) and a fill that does not end
+//     exactly at the end of each flat table now trip an assert. The tables
+//     used to be filled with no check at all, so a future edit of a mask or
+//     a constant could corrupt slider attacks silently. Release builds are
+//     unchanged.
 // =============================================================================
 
 #include "bitboard.h"
@@ -318,12 +327,23 @@ static void init_magic(Square sq, Bitboard* table, bool is_bishop
     m.attacks = table;
     m.shift   = shift;
 
-    // Fill the attack table: for every occupancy subset, store the attacks
+    // Fill the attack table: for every occupancy subset, store the attacks.
+    // The tables have static storage, so every slot starts at zero, and a
+    // slider always attacks at least one square, so a stored attack set is
+    // never zero. A slot that already holds a DIFFERENT attack set therefore
+    // means two occupancies with different attacks share an index: the
+    // magic does not work for this mask (a destructive collision). The
+    // hardcoded magics have none; the assert catches a future edit of the
+    // masks or the constants in Debug builds, where perft alone would only
+    // notice it for positions it happens to reach.
     Bitboard subset = 0;
     for (int i = 0; i < n; i++) {
-        unsigned idx = m.index(subset);
-        table[idx]   = is_bishop ? bishop_attacks_slow(sq, subset)
-                                 : rook_attacks_slow(sq, subset);
+        unsigned idx     = m.index(subset);
+        Bitboard attacks = is_bishop ? bishop_attacks_slow(sq, subset)
+                                     : rook_attacks_slow(sq, subset);
+        assert(idx < unsigned(n));
+        assert(table[idx] == 0ULL || table[idx] == attacks);
+        table[idx] = attacks;
         subset = (subset - mask) & mask;  // Carry-rippler: next subset
     }
 }
@@ -412,6 +432,15 @@ void init_bitboards() {
                    );
         r_ptr += (1 << popcount(rook_mask(s)));
     }
+
+    // The per-square slices must fill each flat table exactly: ending short
+    // would mean a mask changed size, ending past it would have written
+    // beyond the array. Today both tables close exactly (Debug check).
+    assert(size_t(b_ptr - bishop_attack_table)
+           == sizeof(bishop_attack_table) / sizeof(bishop_attack_table[0]));
+    assert(size_t(r_ptr - rook_attack_table)
+           == sizeof(rook_attack_table) / sizeof(rook_attack_table[0]));
+
 #ifdef FACON_REGENERATE_MAGICS
     if (IS_STDERR_INTERACTIVE()) std::cerr << " done.\n" << std::flush;
 #endif

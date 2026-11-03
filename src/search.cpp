@@ -1,5 +1,5 @@
 // =============================================================================
-// Last modified: 2026-07-20 09:30
+// Last modified: 2026-10-28 17:15
 // search.cpp -- Negamax alpha-beta search with iterative deepening
 //
 // Facon 1.1 -- Herrumbre
@@ -455,34 +455,1099 @@
 //     score, stored at depth - 3 as a LOWER bound (under the exclusion
 //     guard, like every store here). Eval-gated and TT-vetoed so hopeless
 //     nodes never pay for it. Changes the bench signature.
+//
+// Facon 1.8 -- Cabo
+//   - "go nodes N": negamax() and quiescence() stop the search when the
+//     total node count reaches the limit, checked at every node through
+//     the same abort flag as the clock. No limit (the default) leaves the
+//     tree untouched.
+//   - Under "go infinite" the single-legal-move shortcut is skipped:
+//     bestmove has to wait for "stop" anyway, and a normal search shows the
+//     GUI the real score of the forced line instead of the shortcut's
+//     placeholder "score cp 0". A mate in 1 still stops the search in that
+//     mode -- the answer is final -- and the engine then waits idle for
+//     "stop" (message "mate-in-1 found -- search stopped, waiting for
+//     stop"). Every other mode keeps both shortcuts as they were.
+//   - The "mate found" time reduction is marked certain, so it still ends
+//     a fixed-movetime search early; the heuristic easy-move reduction no
+//     longer does.
+//   - Elapsed times held in 64 bits.
+//   - Every static evaluation passes the search's own evaluation context,
+//     eval_ctx_ (search.h): evaluate() no longer reads a cache shared with
+//     whoever else calls it.
+//   - Comment correction: a Board copy is about 33 KB, not 16 KB. The
+//     history entries grew from 16 to 24 bytes when StateInfo gained
+//     pawn_hash in 1.7, and to 32 bytes with plies_from_null in 1.8; the
+//     two comments that explain why the search tests legality with
+//     make/unmake instead of is_legal() still gave the old size.
+//   - The search functions and the state they use belong to SearchWorker
+//     (search.h): negamax(), quiescence(), the move ordering, the killers,
+//     new_game() and the iterative deepening of go() are its members, and
+//     their code is unchanged. Search -- the global Searcher, defined below
+//     -- allocates the worker on the heap and passes go(), new_game() and
+//     total_nodes() on to it.
+//   - Moves come from the move pickers (movepick.h) instead of a sorted
+//     list. negamax() used to generate every move of a node, score each one
+//     (move_score()) and sort them all (sort_moves()) before trying the
+//     first -- even at nodes that then returned on the TT or a pruning test
+//     without trying any. Now it takes its moves one at a time from a
+//     MovePicker, which generates each stage only when the loop reaches it:
+//     the TT probe comes before any generation, and the TT move is vetted
+//     with is_pseudo_legal() instead of a scan of the generated list.
+//     quiescence() and ProbCut take theirs from a CapturePicker, which hands
+//     out only the captures that do not lose material, so their own SEE
+//     tests are gone. see(), the MVV-LVA table, move_score(), sort_moves()
+//     and the ordering constants left this file. The tiers keep their
+//     order; what changes is that underpromotions come last (quiescence and
+//     ProbCut no longer try the capturing ones), that ProbCut also tries a
+//     quiet queen promotion its SEE test used to skip (quiescence always
+//     did), that quiet moves are ordered by the plain sum of their two
+//     history entries, read when their stage begins, and that equal scores
+//     can break differently. The tree changes, and so does the bench
+//     signature.
+//   - When late move pruning or futility pruning prunes a quiet move, the
+//     search calls the picker's skip_quiets(): their tests then hold for
+//     every later quiet move (every later one that gives no check, when
+//     the pruning spares checks; see below), which is no longer generated
+//     or handed out only to be pruned. The pruning decisions are the same
+//     as without it (see the comments at both call sites).
+//   - 50-move rule: a node whose half-move clock has reached 100 is a draw
+//     unless the side to move is checkmated, which negamax() now scores as
+//     a mate (has_legal_move() decides it, only for a side in check).
+//     Previously every such node was a draw, so the search did not see a
+//     mate delivered by the move that reaches the limit -- neither its own
+//     (with 6k1/5ppp/8/8/8/8/8/R5K1 w - - 99 60 it played a1b1 for a draw
+//     instead of a1a8 mate) nor one it walked into.
+//   - Quiescence search in check: a side in check no longer stands pat. It
+//     cannot pass, so the static evaluation is no score it can claim:
+//     quiescence_evasions() searches every legal evasion instead, quiet
+//     ones included, and scores a side without one as mated. Previously
+//     such a node stood pat and then tried its captures only: a side mated
+//     on the board scored its static evaluation (-316 in a test position),
+//     and 41% of the nodes in check cut off on a stand pat the side could
+//     not claim. Quiescence reaches a position in check only through a
+//     move that gives check -- a capture, a promotion, or now an evasion;
+//     negamax() extends checks instead of entering quiescence in check, and
+//     the extension's comment no longer gives as its reason that
+//     quiescence would miss the evasions.
+//   - Positions in check get only their evasions from the move picker:
+//     negamax() passes in_check to MovePicker, which then generates each
+//     stage with the evasion mask (movegen.h). About three quarters of the
+//     moves handed out at those nodes used to be illegal, made and unmade
+//     only to find so.
+//   - The pruning of quiet moves spares checks. Move-level futility pruning
+//     never prunes a move that gives check, and late move pruning does not
+//     up to depth LMP_SPARE_CHECKS_MAX_DEPTH (search.h); deeper it prunes
+//     them as before. Both used to prune checks like any other quiet move,
+//     mates included. LMP asks the picker (gives_check(), before the move
+//     is made), futility the board (in_check(), after it). When a pruning
+//     that spares checks prunes a quiet move, skip_quiets(true) has the
+//     picker hand out only the quiet checks from then on. legal_count now
+//     counts only the legal moves searched: a move futility prunes is no
+//     longer counted. Under the previous rules that made no difference, as
+//     no quiet move followed a futility prune; now it keeps skip_quiets()
+//     exact, since LMP can still test a check that follows one.
+//   - The evaluation in use: every static evaluation the search reads --
+//     negamax()'s, quiescence's stand pat, the evaluation at the ply limit
+//     -- comes from eval_in_use() (search.h), which scales the raw
+//     evaluation toward a draw once the half-move clock passes
+//     FIFTY_MOVE_SCALE_START, down to 0 at the 50-move limit, and clamps it
+//     below the mate scores. The TT entry keeps the raw evaluation, as
+//     before; a TT entry without one (a collision with a position in check)
+//     no longer passes the refined evaluation on as if it were raw.
+//     Previously the static evaluation knew nothing of the clock, so a line
+//     that ended short of the limit -- reduced or pruned -- scored at full
+//     value an advantage that could not be converted in time: king, bishop
+//     and knight against king (the bench's position 10) with the clock at
+//     85 read +986 at depth 18, and now reads +18.
+//   - The search profile (FACON_DEBUG builds only; SearchProfile in
+//     search.h): negamax(), quiescence() and quiescence_evasions() count
+//     their nodes by kind, every pruning, reduction and extension that
+//     fires, how each node ends and the place and kind of the move that
+//     cuts it, through the PROFILE_ macros -- one line per counter, each
+//     expanding to nothing in a release build, whose machine code they
+//     leave unchanged. SearchProfile::print() writes the report that
+//     "bench" and the "profile" command show. It replaces the five
+//     diagnostic counters of 1.4 (LMR, null move, TT cutoffs) and their
+//     "info string ST:" line after every iteration.
+//   - The transposition table moved to buckets (tt.h). negamax() reads a
+//     probe's result as TTData -- move, score, eval, depth and bound as
+//     plain fields -- instead of the stored entry. It asks for the bucket
+//     of each child position as soon as the child's key is known (after
+//     make_move() in the move loop and in ProbCut, after the null move):
+//     TT.prefetch() starts the memory access, and the work before the
+//     child's probe overlaps with it. Every store goes through tt_store(),
+//     which counts in the profile what the store did (an empty entry, the
+//     same position, another position's entry of an earlier search or of
+//     this one, or no write because the same position's deeper entry was
+//     kept).
+//   - quiescence() and quiescence_evasions() use the transposition table.
+//     A stored result whose bound settles the window ends the node, and a
+//     node that searched its moves stores its result at depth 0 -- never
+//     -1, which the TT's unsigned depth field would read as 255. A stand
+//     pat cutoff is not stored. quiescence() evaluates first and probes
+//     after, so the bucket the parent prefetched has time to arrive; the
+//     stored score, when its bound allows, refines the stand pat, as it
+//     refines negamax()'s static evaluation. In check the TT move is
+//     searched first. Both functions prefetch a child's bucket after
+//     make_move(), as negamax() does. Before, quiescence neither probed nor
+//     stored: every capture line was searched again at every visit.
+//   - quiescence() and quiescence_evasions() are fail-soft: they return the
+//     best score found -- the stand pat or a move's -- instead of beta on a
+//     cutoff and alpha on a fail-low, so the scores stored, by them and by
+//     their callers, are tighter bounds.
+//   - The search profile counts quiescence's TT hits, its TT cutoffs and
+//     its stores; the main search's line of TT stores counts both searches.
+//   - Principal variation search. At a PV node only the first move is
+//     searched with the open window; every other move is searched first
+//     with a zero window, which only asks whether it beats alpha, and again
+//     with the open window if it does. A move reduced by LMR climbs one
+//     more step: when its reduced search beats alpha, it is searched at
+//     full depth with the zero window before the open one. The nodes of
+//     the zero-window searches are non-PV nodes, so the PV nodes shrink to
+//     the principal variation and the moves that challenge it -- in a set
+//     of game positions searched to depth 12, 0.3% of the expanded nodes,
+//     against 15% before, when every move of a PV node that LMR did not
+//     reduce was searched with the open window.
+//   - Reverse futility pruning and null-move pruning no longer run at PV
+//     nodes.
+//   - Internal iterative reductions also at expected cut nodes. negamax()
+//     takes cut_node (search.h), the node type the search expects, and
+//     passes it down every recursive call -- the propagation of node types
+//     the 1.5 notes above left for a future version of PVS. With PVS alone
+//     the reduction would all but vanish: it ran at PV nodes only, and few
+//     remain.
+//   - The search profile counts the zero-window searches of later moves at
+//     PV nodes and the open-window searches that follow them (PVS_SCOUTS,
+//     PVS_RESEARCHES, PVS_RESEARCH_LOWS), instead of the later moves searched
+//     with the open window (LATE_OPEN_PV). Reverse futility no longer counts
+//     PV nodes apart: it does not run there.
+//   - Null-move pruning runs only with the static evaluation at or above
+//     beta. Below it a pass that still fails high is rare -- in a set of
+//     game positions searched to depth 12, 46,287 of 4,878,651 such tries
+//     cut, under 1% -- and every try pays for a reduced search.
+//   - The null move's reduction grows with the depth and with the static
+//     evaluation's margin over beta (the formula is in search.h), where it
+//     was a fixed 3 plies: at depth 8, with the evaluation a pawn above
+//     beta, it is 5. With the gate above, the bench at depth 16 searches
+//     29% fewer nodes. A cut still returns beta, and no verification search
+//     confirms it: one from depth 12 on, measured on that bench, overturned
+//     1 cut of 657 and cost 16% more nodes.
+//   - ProbCut returns at once when its reduced search was aborted, as every
+//     other search here does. Before, the score of the aborted search was
+//     still compared with pcbeta, and could be stored in the TT and
+//     returned. The reduction has a name, PC_REDUCTION (search.h); the TT
+//     veto and the store use pc_depth + 1, the depth - 3 they used before.
+//   - The pruning log (FACON_DEBUG builds only; PruneLog in search.h):
+//     reverse futility, razoring, the null move and ProbCut offer it each
+//     node they end, through LOG_PRUNING -- one line at each, which, like
+//     the PROFILE_ macros, expands to nothing in a release build.
+//     PruneLog::note() keeps the sample, which the "precision" command
+//     (uci.cpp) searches again.
+//   - The search profile counts the plies the null move's reductions take
+//     off (NMP_PLIES), and the report gives their average. It no longer
+//     counts the null-move tries and cuts with the static evaluation below
+//     beta, which the gate leaves at zero.
+//   - Late move reductions reworked. They start at the second legal move,
+//     the third at a PV node (the fourth before), and now reach the
+//     killers. The reduction is the table's entry -- now
+//     int(0.5 + ln(depth) * ln(move) / 2.25), rounded rather than truncated
+//     -- adjusted by the node and the move: less at a PV node, more at an
+//     expected cut node and when not improving, less for the killers and
+//     the countermove and for a move that gives check, and less or more by
+//     the move's history (search.h). A move whose reduction comes to 0 or
+//     less is searched at full depth; before, every move that qualified
+//     for a reduction lost at least a ply. A reduced move that beats alpha
+//     is searched again one ply deeper when it beat the best score by a
+//     wide margin and one ply shallower when only barely; when one ply
+//     shallower is no deeper than the reduced search, its score stands. In
+//     a set of game positions searched to depth 12, 25% fewer nodes; on the
+//     bench at depth 16, 42%.
+//   - init_lmr_table() reads SearchWorker::LMR_BASE and LMR_DIVISOR instead
+//     of a copy of the divisor.
+//   - The pruning log takes in the reduction decisions: a reduced move
+//     whose reduced search failed low is offered through LOG_REDUCTION, the
+//     position after the move with its full depth, under a kind named for
+//     what adjusted its reduction (reduction_kind()).
+//   - The search profile counts the reduced moves that beat alpha and were
+//     searched again one ply deeper or shallower, or not at all
+//     (LMR_DEEPER, LMR_SHALLOWER, LMR_NOT_RESEARCHED); LMR_RESEARCHES counts
+//     every reduced move that beat alpha.
+//   - The evaluation in use is no longer scaled by the half-move clock:
+//     eval_in_use() takes the raw evaluation alone and clamps it below the
+//     mate scores. With the scaling, a reduced search past clock 50 -- the
+//     null move's, LMR's -- ended its lines at a lower clock than the full
+//     search it stood in for, and so saw a larger advantage: there the null
+//     move was wrong twice as often as in the same positions at clock 0
+//     (12.5% of its decisions against 5.5%, depth 12), and the trees were
+//     twice as large. In games started from such positions the engine
+//     without the scaling scored +14.5 at 3+0.03 and +2.7 at 10+0.1. King,
+//     bishop and knight against king at clock 85 reads about +1020 up to
+//     depth 16 (with the scaling, about +100) and +17 at depth 18 either
+//     way, where the 50-move limit enters the horizon.
+//   - Move-level futility pruning acts up to depth 10, where it stopped at
+//     2, with a margin of 50 plus 60 per ply (60 more when improving),
+//     where it was 150 per ply (search.h). Its other rules stand: never a
+//     move that gives check, at PV nodes too, and skip_quiets(true) once it
+//     prunes. In self-play at 3+0.03 the change scored about +36, and at
+//     10+0.1 +9 (600 games), though the tree searched to a fixed depth is
+//     about as large. Reverse futility ends a quarter fewer nodes, as if
+//     many of the quiet moves futility now skips had led to a node it
+//     would have ended at once.
+//   - The pruning log takes in the quiet moves that late move pruning and
+//     futility pruning skip: the first each skips at a node, offered
+//     through LOG_SKIPPED_MOVE (log_skipped_move()), the position after the
+//     move with its full depth. quiescence_value() runs the quiescence
+//     search alone, for the "precision" command to verify the moves skipped
+//     at depth 1.
+//   - Correction history (search.h). negamax() adds correction() to the
+//     raw evaluation before eval_in_use() clamps it, with all seven tables,
+//     and quiescence() adds it to its stand pat with the five position
+//     tables; the TT still keeps the raw evaluation, and its bound still
+//     refines the corrected one. negamax() trains the tables
+//     (update_correction()) against the corrected evaluation, before the
+//     refinement: at a beta cutoff by a quiet move that is not a promotion,
+//     when the score is above it; at the end of a node whose result is
+//     exact, unless the best move captures or promotes, or a fail-low
+//     below it. Never in check, at a singular verification, with a mate
+//     score or once the search is aborted. The corrected evaluation feeds
+//     every decision the static evaluation fed, the improving flag
+//     included. Where the raw and the corrected evaluation disagree, the
+//     corrected one decides right far more often: in game positions,
+//     checked by a search four plies deeper, reverse futility is wrong in
+//     14% of those decisions with the raw evaluation and in 3.5% with the
+//     corrected one, the null move's gate in 58% and 10%, quiescence's
+//     stand pat in 47% and 20%.
+//   - The butterfly history is halved at the top of go() instead of
+//     cleared -- quiescence_value() halves it too -- and cleared in
+//     new_game() with the other tables kept per game. A quiet move's
+//     cutoff updates the history tables by HISTORY_BONUS_SCALE times
+//     depth^2, up to HISTORY_BONUS_MAX (search.h), instead of depth^2: with
+//     a step of depth^2 the entries stayed small, and late move
+//     reductions' history adjustment, one ply per LMR_HISTORY_DIVISOR,
+//     hardly acted. On game positions searched to depth 12 it now acts on
+//     57% of the moves LMR sees, against 8%, and a quarter fewer of the
+//     reduced moves beat alpha in their reduced search.
+//   - Comment correction (singular extensions): a verification whose node
+//     has no legal move but the excluded one makes that move singular only
+//     in check. Out of check the node scores a stalemate, 0, which fails
+//     high when the verification's bound is at or below 0, and the only
+//     move is judged not singular; the comments said it always was.
+//   - Late move reductions also at nodes in check: their quiet evasions are
+//     reduced like any other quiet move, and such a node, with no static
+//     evaluation, counts as not improving. On game positions searched to
+//     depth 12 the tree stays about the same size.
+//   - Aspiration windows also after a previous score of 0: a balanced or
+//     drawn position used to cost every later iteration the full window.
+//   - When the search stops inside an iteration that searched the last
+//     completed iteration's best move first and then saw another root move
+//     beat alpha, that move is played (root_first_, root_raised_ in
+//     search.h): it is better at the interrupted depth. A fail-low of the
+//     aspiration window clears both, since the search again may start from
+//     another move. The search's result keeps the completed iteration's
+//     score; the output shows the move's own. The interrupted iteration's
+//     info line carries that move's score there, as a lower bound, and its
+//     line (root_raised_score_, root_raised_pv_), so that the last line
+//     printed begins with the move played, as GUIs and match runners
+//     expect; the summary names the move with that score. print_pv_line()
+//     prints both lines' moves.
+//   - The aspiration windows' log lines show the delta applied and the next
+//     one, "delta 50 (next 100)"; they showed the next one alone.
+//   - Lazy SMP (the pool's design is in search.h). Search is a pool of
+//     search threads. Thread 0, the main thread, runs every search --
+//     start() for "go", search() for "bench" and "precision" -- and prints
+//     bestmove itself, after the "go infinite" wait, which now sleeps on a
+//     condition variable that stop() notifies (the search thread uci.cpp
+//     used to start polled the stop flag every 20 ms). go() starts the
+//     helpers once past the single-move shortcut and stops them when its
+//     loop ends; help() is their search: the same iterative deepening from
+//     depth 1, silent, with no limit of its own. go()'s per-search reset,
+//     its per-iteration reset and its aspiration-window loop moved into
+//     reset_search_state(), begin_iteration() and aspiration_search(),
+//     which help() shares, and quiescence_value() the first; the window's
+//     log lines are the main thread's alone, as are currmove, "new best"
+//     and the heartbeat. The check every 2048 nodes is poll_stop(): for the
+//     main thread the time manager and the node limit shared with the
+//     helpers, for a helper the main thread's signal; it also publishes
+//     the node count, and the totals the main thread prints count every
+//     thread; the nodes per second it prints are 64-bit, since with
+//     hundreds of threads they can pass 2^31. With one thread the search,
+//     its tree and its output are what they were.
+//   - The threads vote for the move (Search::vote()) when helpers searched
+//     too and no depth limit was set. Each worker keeps its opinion as it
+//     searches -- record_iteration() at each completed iteration,
+//     record_interrupted() when an interrupted one proved another move
+//     better, the rule go() already applied to its own move, now applied by
+//     the helpers too -- and once they are idle the main thread has them
+//     vote: a winning mate decides alone; otherwise the threads not being
+//     mated give their move (score - worst + VOTE_SCORE_OFFSET) * depth
+//     votes. When the vote overrides the main thread's move, go() prints
+//     the reporting thread's line last, so the last line begins with the
+//     move played, and an "info string vote:" summary. With one thread,
+//     or a depth limit, the move is the main thread's, as before.
+//   - The correction history's position tables are shared by the pool's
+//     threads (search.h): correction() and update_correction() reach them
+//     through corr_, as relaxed atomics (load_correction(),
+//     correction_gravity()); SearchWorker::new_game() clears only the move
+//     tables, and Search::new_game() the shared ones. The worker's
+//     constructor moved here, out of line, to take the pool's tables.
+//   - The shared tables are allocated in a block of their own
+//     (allocate_correction_tables(), from set_threads() before the first
+//     worker): on Linux on a 2 MB boundary, with madvise() asking for a
+//     huge page, as for the TT's table; elsewhere on a page boundary. A
+//     refusal ends the process with a message, as for a worker. Inside the
+//     Search object they cost the bench about 4% of its speed with one
+//     thread on the developer's machine.
+//   - The tablebase band (types.h) is treated as the mates are wherever a
+//     score is a proof rather than an estimate: the vote (a proven win
+//     decides alone, a proven loss stays out), the guards of ProbCut, of
+//     the singular verification and of the correction history, and the
+//     full aspiration window. The tests of mates alone stay as they were:
+//     the mate's distance, the mate in 1, the time manager's found mate.
+//     Every score prints through uci_score() or text_score(), which give a
+//     tablebase result as 20000 centipawns less its distance in plies.
+//   - Syzygy tablebases (syzygy.h) inside the tree: negamax() probes a
+//     position with few enough pieces, its half-move clock at 0 and no
+//     castling rights, except at the root and at a singular verification
+//     (TABLEBASES, in negamax()). A draw, a win at or above beta or a loss
+//     at or below alpha is stored in the TT and returned; otherwise at a PV
+//     node a win raises alpha and bounds the result from below, and a loss
+//     caps every move's score. The pool sets the probes' limits for each
+//     search (tb_cardinality_, tb_probe_depth_): start() from the tables
+//     loaded and the options, search() none, so the bench and "precision"
+//     search the same tree with tables or without. The hits are counted
+//     (SearchStats::tbhits) and published like the nodes, and every info
+//     line that gives the nodes gives "tbhits" when the search probes.
+//   - LMR reads its table's row for the node's depth up to MAX_PLY - 1, the
+//     last. The iterations stop at that depth, but the check and singular
+//     extensions can take a node past it, and then the read fell beyond
+//     the table. Practically out of reach before the tablebases: a position
+//     they settle reaches the last iterations in milliseconds.
+//   - The root in the tablebases (TABLEBASES AT THE ROOT, in go()): a root
+//     the tables know has its moves ranked by them (Syzygy::rank_root(),
+//     DTZ, or WDL when a DTZ table is missing), and every thread searches
+//     only the moves of the best rank -- negamax() skips the others at ply
+//     0 --; a single one is played at once, as a single legal move is.
+//     Ranked by DTZ, or not a win, the tree is not probed for the rest of
+//     that search. One info string says what the tables found, the scores
+//     shown are their verdict unless the search finds a mate
+//     (shown_score()), and the ranking's probes count as tablebase hits:
+//     "tbhits" shows on the info lines when the tables ranked the root too.
 // =============================================================================
 
 #include "search.h"
+#include "movepick.h"   // MovePicker, CapturePicker -- the order moves are tried in
+#include "syzygy.h"     // Syzygy::probe_wdl(), rank_root() and the probes' settings -- TABLEBASES
 #include <iostream>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>      // std::exit() -- memory the system refuses (set_threads())
 #include <cstring>
+#include <new>          // std::nothrow -- the workers, the correction tables
+#if defined(__linux__)
+#include <sys/mman.h>   // madvise() -- the correction tables' huge page
+#endif
+#ifdef FACON_DEBUG
+#  include <iomanip>    // std::setw, std::setprecision -- the profile report
+#  include <ostream>    // std::ostream -- SearchProfile::print()'s output
+#  include <sstream>    // std::ostringstream -- the profile report
+#  include <string>     // std::string -- the report's formatted numbers
+#endif
 
-// Global instance
+// =============================================================================
+// SEARCH PROFILE COUNTERS
+// =============================================================================
+// The search updates its profile (SearchProfile in search.h) through these:
+//   PROFILE_COUNT(c)          adds 1 to counter c;
+//   PROFILE_COUNT_IF(cond, c) adds 1 to counter c when cond holds;
+//   PROFILE_ADD(c, n)         adds n to counter c;
+//   PROFILE_COUNT_AT(i)       adds 1 to the counter at index i, an expression
+//                             that picks the counter as the search runs (the
+//                             place or the kind of a cutting move).
+// c is a counter's name (NODES, RFP_CUTS, ...); i is written with
+// SearchProfile:: names. In a FACON_DEBUG build they update profile_, so
+// they are usable only inside SearchWorker's member functions. Otherwise
+// each one expands to ((void)0), which is still a whole statement and
+// compiles to nothing, its arguments included: a release build is the same
+// code, instruction for instruction, as without them. A condition therefore
+// goes inside the macro, never in an "if" around it: the "if" would stay in
+// a release build, and even with an empty body it changes the code the
+// compiler generates (measured on this search: its machine code differed).
+#ifdef FACON_DEBUG
+#  define PROFILE_COUNT_AT(i)       (++profile_.count[i])
+#  define PROFILE_COUNT(c)          PROFILE_COUNT_AT(SearchProfile::c)
+#  define PROFILE_COUNT_IF(cond, c) ((cond) ? (void)PROFILE_COUNT(c) : (void)0)
+#  define PROFILE_ADD(c, n)         (profile_.count[SearchProfile::c] += uint64_t(n))
+#else
+#  define PROFILE_COUNT_AT(i)       ((void)0)
+#  define PROFILE_COUNT(c)          ((void)0)
+#  define PROFILE_COUNT_IF(cond, c) ((void)0)
+#  define PROFILE_ADD(c, n)         ((void)0)
+#endif
+
+// =============================================================================
+// PRUNING LOG
+// =============================================================================
+// LOG_PRUNING(kind) offers the node a pruning is about to end to the pruning
+// log (PruneLog in search.h), as a decision of that kind, named without the
+// prefix: LOG_PRUNING(NULL_MOVE). It reads negamax()'s board, ply, depth and
+// window, so it is usable only at negamax()'s node prunings. It leaves out
+// the nodes of a singular verification (excluded_[ply] set) and every
+// decision taken once the search is aborted, whose scores mean nothing.
+// Like the PROFILE_ macros it is a whole statement, which a release build
+// compiles to nothing.
+#ifdef FACON_DEBUG
+#  define LOG_PRUNING(kind)                                                 \
+       ((excluded_[ply] == MOVE_NONE && !abort_search_)                     \
+            ? prune_log_.note(PruneLog::kind, board, ply, depth, alpha, beta) \
+            : (void)0)
+#else
+#  define LOG_PRUNING(kind) ((void)0)
+#endif
+
+// LOG_REDUCTION(failed_low, kind) offers a reduction decision to the same
+// log: right after a reduced search, with the move still made, when
+// failed_low holds -- the reduced search did not beat alpha, so the move is
+// judged no better than alpha. It records the position after the move, its
+// ply (ply + 1), the full depth the move would have had (new_depth) and the
+// node's window, under kind, an expression evaluated only then. Usable only
+// in negamax()'s move loop. It leaves out what LOG_PRUNING leaves out, and
+// a release build compiles it to nothing, its arguments included.
+#ifdef FACON_DEBUG
+#  define LOG_REDUCTION(failed_low, kind)                                    \
+       (((failed_low) && excluded_[ply] == MOVE_NONE && !abort_search_)     \
+            ? prune_log_.note((kind), board, ply + 1, new_depth, alpha, beta) \
+            : (void)0)
+#else
+#  define LOG_REDUCTION(failed_low, kind) ((void)0)
+#endif
+
+// LOG_SKIPPED_MOVE(kind, made) offers the quiet move m that late move
+// pruning or futility pruning is about to skip to the same log, under kind
+// (named without the prefix), through log_skipped_move(): the position
+// after the move with its full depth (depth - 1) and the node's window.
+// made tells whether m is on the board already. Usable only in negamax()'s
+// move loop; it leaves out what LOG_PRUNING leaves out, and a release build
+// compiles it to nothing.
+#ifdef FACON_DEBUG
+#  define LOG_SKIPPED_MOVE(kind, made)                                       \
+       ((excluded_[ply] == MOVE_NONE && !abort_search_)                     \
+            ? log_skipped_move(PruneLog::kind, board, m, (made), ply, depth, \
+                               alpha, beta)                                 \
+            : (void)0)
+#else
+#  define LOG_SKIPPED_MOVE(kind, made) ((void)0)
+#endif
+
+// The engine's search: the pool of search threads. Constructed before
+// main() with no threads; main() creates the main thread (set_threads()).
 Search Searcher;
+
+// =============================================================================
+// SCORES AS THE ENGINE PRINTS THEM
+// =============================================================================
+// In a UCI "score": "mate N", N moves to the mate, negative when the engine
+// is mated; "cp X" otherwise, where a tablebase result prints as
+// TB_DISPLAY_CP less its distance from the root in plies, negative for a
+// loss -- the figure GUIs already read as a tablebase win -- rather than as
+// its place in the band. In a summary written for a person: "mate N", or
+// the centipawns with their sign, "+35cp", "-120cp", "0cp", a tablebase
+// result's as in the UCI line.
+namespace {
+
+constexpr int TB_DISPLAY_CP = 20000;
+
+// Moves to the mate a mate score stands for, counted from the root.
+int moves_to_mate(Score s) {
+    return (SCORE_MATE - std::abs(s) + 1) / 2;
+}
+
+// The centipawns a score prints as: itself, or for a tablebase result
+// TB_DISPLAY_CP less its distance in plies, with its sign.
+int shown_cp(Score s) {
+    if (!is_tb_score(s))
+        return s;
+    const int shown = TB_DISPLAY_CP - (SCORE_TB_WIN - std::abs(s));
+    return s > 0 ? shown : -shown;
+}
+
+// The score as a UCI info line's "score" field gives it, without the word.
+std::string uci_score(Score s) {
+    if (is_mate_score(s))
+        return "mate " + std::to_string(s > 0 ? moves_to_mate(s) : -moves_to_mate(s));
+    return "cp " + std::to_string(shown_cp(s));
+}
+
+// The score as the engine's summaries give it.
+std::string text_score(Score s) {
+    if (is_mate_score(s))
+        return "mate " + std::to_string(s > 0 ? moves_to_mate(s) : -moves_to_mate(s));
+    const int cp = shown_cp(s);
+    return (cp > 0 ? "+" : "") + std::to_string(cp) + "cp";
+}
+
+// A tablebase result as the root's info string names it (TABLEBASES AT
+// THE ROOT, go()).
+const char* wdl_name(Syzygy::Wdl wdl) {
+    switch (wdl) {
+        case Syzygy::Wdl::WIN:          return "win";
+        case Syzygy::Wdl::CURSED_WIN:   return "cursed win";
+        case Syzygy::Wdl::DRAW:         return "draw";
+        case Syzygy::Wdl::BLESSED_LOSS: return "blessed loss";
+        case Syzygy::Wdl::LOSS:         return "loss";
+        default:                        return "unknown";  // FAILED: never, once ranked
+    }
+}
+
+} // namespace
+
+// The scores the output shows (search.h): the tables' verdict on a root
+// they ranked, unless the search's score is a mate, which says more.
+bool SearchWorker::table_shown(Score s) const {
+    return pool_.tb_root_.ranked && !is_mate_score(s);
+}
+
+Score SearchWorker::shown_score(Score s) const {
+    return table_shown(s) ? pool_.tb_root_score() : s;
+}
+
+// A worker of the pool: its thread's index, and the pool's correction
+// tables, which every worker of the pool shares (search.h), allocated
+// before the first worker (set_threads()).
+SearchWorker::SearchWorker(Search& pool, int index)
+    : pool_(pool), index_(index), corr_(*pool.correction_tables_) {}
+
+// =============================================================================
+// SEARCH -- the pool of search threads
+// =============================================================================
+// The threads, their job slots and the jobs (see the Search class in
+// search.h). Every job runs on a pool thread; the UCI thread dispatches and
+// waits, and so does the main thread for its helpers. The slot's mutex
+// orders everything a job needs: what the dispatcher wrote before
+// dispatch() is visible to the job, and what the job wrote is visible to
+// whoever returns from wait_idle() -- the position and the limits of a
+// search, its result, the workers' counters.
+
+Search::~Search() { shutdown(); }
+
+void Search::shutdown() {
+    for (auto& thread : threads_) {
+        // A thread whose worker could not be created has already returned
+        // (thread_main()), so only the others are told to end.
+        if (thread->worker)
+            dispatch(*thread, Job::EXIT);
+        if (thread->handle.joinable())
+            thread->handle.join();
+    }
+    threads_.clear();
+}
+
+void Search::dispatch(PoolThread& thread, Job job) {
+    {
+        std::lock_guard<std::mutex> lock(thread.mutex);
+        assert(thread.job == Job::NONE);  // only an idle thread takes a job
+        thread.job = job;
+    }
+    thread.cv.notify_all();
+}
+
+void Search::wait_idle(PoolThread& thread) {
+    std::unique_lock<std::mutex> lock(thread.mutex);
+    thread.cv.wait(lock, [&thread] { return thread.job == Job::NONE; });
+}
+
+// The body of a pool thread. The worker is created here, by the thread that
+// will use it, so that its pages -- written first by the constructor, which
+// zeroes them -- belong to this thread: on a machine with several memory
+// nodes the system places them on the thread's own node. new(std::nothrow)
+// rather than std::make_unique: under -fno-exceptions a refused allocation
+// would end the process without a word, and set_threads() reports it.
+// Then the thread waits for jobs, runs each one, empties its slot and wakes
+// whoever is waiting for it, until EXIT. The slot is notified with
+// notify_all(): the thread and its waiters sleep on the same condition
+// variable, for different conditions.
+void Search::thread_main(PoolThread* thread, int index) {
+    thread->worker.reset(new (std::nothrow) SearchWorker(*this, index));
+    const bool created = thread->worker != nullptr;
+    {
+        std::lock_guard<std::mutex> lock(thread->mutex);
+        thread->job = Job::NONE;
+    }
+    thread->cv.notify_all();
+    if (!created)
+        return;
+
+    while (true) {
+        Job job;
+        {
+            std::unique_lock<std::mutex> lock(thread->mutex);
+            thread->cv.wait(lock, [thread] { return thread->job != Job::NONE; });
+            job = thread->job;
+        }
+        if (job == Job::EXIT)
+            return;
+
+        run_job(*thread, index, job);
+
+        {
+            std::lock_guard<std::mutex> lock(thread->mutex);
+            thread->job = Job::NONE;
+        }
+        thread->cv.notify_all();
+    }
+}
+
+void Search::run_job(PoolThread& thread, int index, Job job) {
+    switch (job) {
+        case Job::MAIN:
+            main_job();
+            break;
+        case Job::HELP: {
+            // The helper's own copy of the root: the main thread searches
+            // another, and root_ stays as it is until the search ends.
+            Board board = root_;
+            thread.worker->help(board);
+            break;
+        }
+        case Job::CLEAR_TT:
+            TT.clear_part(index, clear_parts_);
+            break;
+        case Job::NEW_GAME:
+            thread.worker->new_game();
+            break;
+        default:
+            break;
+    }
+}
+
+// The search of start() or search(), on thread 0. The main thread searches
+// a copy of root_ -- the helpers copy root_ as they start, and the search
+// moves pieces on its board as it goes. Its worker starts and stops the
+// helpers itself (SearchWorker::go()). For start(), the bestmove follows:
+// under "go infinite" (TM.wait_for_stop) only once "stop" or "quit" has
+// arrived, even when the search ended on its own -- a depth cap, a mate in
+// 1 -- as UCI requires. The wait sleeps on stop_cv_, which stop() notifies:
+// no CPU, and the answer comes the moment "stop" does. It replaces the 20 ms
+// polling of the thread uci.cpp used to start.
+void Search::main_job() {
+    Board board = root_;
+    result_ = threads_[0]->worker->go(board);
+
+    if (!report_bestmove_)
+        return;
+
+    if (TM.wait_for_stop) {
+        std::unique_lock<std::mutex> lock(stop_mutex_);
+        stop_cv_.wait(lock, [] { return TM.stop.load(); });
+    }
+    std::cout << "bestmove " << move_to_uci(result_.best_move) << "\n"
+              << std::flush;
+}
+
+void Search::set_threads(int count) {
+    count = std::clamp(count, 1, THREADS_MAX);
+
+    // Fewer threads: the last ones end, and their workers with them.
+    while (int(threads_.size()) > count) {
+        PoolThread& thread = *threads_.back();
+        dispatch(thread, Job::EXIT);
+        thread.handle.join();
+        threads_.pop_back();
+    }
+
+    // The correction tables every worker shares, before the first worker
+    // takes their address: once, the first time threads are created. If
+    // the system refuses the memory, the engine says so and exits, as for
+    // a worker below.
+    if (!correction_tables_ && !allocate_correction_tables()) {
+        std::cout << "info string Correction history could not be allocated"
+                     " (not enough memory), exiting\n"
+                  << std::flush;
+        std::exit(EXIT_FAILURE);
+    }
+
+    // More: every new thread starts at once and creates its worker; then
+    // each one is waited for. The slot says CREATE until the worker exists
+    // (or the allocation failed). Each PoolThread is allocated apart and
+    // never moves, so the thread may keep its address while the vector
+    // grows. A thread the system will not start at all (a limit on the
+    // number of threads, or no address space left for its stack) ends the
+    // process instead: std::thread reports that only by throwing, and the
+    // engine catches nothing (release builds are compiled without
+    // exceptions), so std::terminate() prints the runtime's message to
+    // stderr and aborts.
+    const int first = int(threads_.size());
+    for (int index = first; index < count; index++) {
+        threads_.push_back(std::make_unique<PoolThread>());
+        PoolThread* thread = threads_.back().get();
+        thread->job    = Job::CREATE;
+        thread->handle = std::thread(&Search::thread_main, this, thread, index);
+    }
+    bool refused = false;
+    for (int index = first; index < count; index++) {
+        wait_idle(*threads_[index]);
+        if (!threads_[index]->worker)
+            refused = true;
+    }
+
+    // A worker the system would not give memory to: the engine says so and
+    // exits, as for a "Hash" it cannot allocate (tt.cpp), rather than play
+    // on with fewer threads than it was asked for. The threads end first.
+    if (refused) {
+        shutdown();
+        std::cout << "info string Threads " << count
+                  << " could not be allocated (not enough memory), exiting\n"
+                  << std::flush;
+        std::exit(EXIT_FAILURE);
+    }
+}
+
+// Where the correction tables' block starts. On Linux on a 2 MB boundary,
+// the size of a huge page, and madvise() asks the kernel to back the block
+// with one, as for the TT's table (tt.cpp, allocate()): the block is then a
+// whole huge page, 2 MB for the 320 KB of tables. Elsewhere on a page
+// boundary, 4 KB. Either way the tables start on a page boundary of a
+// block of their own, where they were measured, and the two page sizes
+// gave the same speed.
+#if defined(__linux__)
+constexpr std::size_t CORRECTION_ALIGNMENT = 2 * 1024 * 1024;
+#else
+constexpr std::size_t CORRECTION_ALIGNMENT = 4 * 1024;
+#endif
+
+bool Search::allocate_correction_tables() {
+    const std::size_t bytes = (sizeof(SearchWorker::CorrectionTables) + CORRECTION_ALIGNMENT - 1)
+                            & ~(CORRECTION_ALIGNMENT - 1);
+    unsigned char* raw = new (std::nothrow) unsigned char[bytes + CORRECTION_ALIGNMENT];
+    if (!raw)
+        return false;
+
+    const uintptr_t start = (reinterpret_cast<uintptr_t>(raw) + CORRECTION_ALIGNMENT - 1)
+                          & ~uintptr_t(CORRECTION_ALIGNMENT - 1);
+
+#if defined(__linux__)
+    // Advice, not a request that can fail the allocation: if huge pages
+    // are disabled or unavailable, the block keeps normal pages. Given
+    // before the tables are zeroed, which is when the kernel picks the
+    // pages' size.
+    (void)madvise(reinterpret_cast<void*>(start), bytes, MADV_HUGEPAGE);
+#endif
+
+    // Value-initialized: the tables start at zero, as new_game() leaves
+    // them.
+    correction_memory_.reset(raw);
+    correction_tables_ = new (reinterpret_cast<void*>(start)) SearchWorker::CorrectionTables();
+    return true;
+}
+
+void Search::print_info() const {
+    // Both sizes to a tenth of a MB, so that one thread's total and its
+    // per-thread figure agree.
+    const double each_mb  = double(sizeof(SearchWorker)) / (1024.0 * 1024.0);
+    const double total_mb = each_mb * double(threads_.size());
+    std::cerr << "Search threads: " << threads_.size() << " ("
+              << int(total_mb * 10.0 + 0.5) / 10.0 << " MB of per-thread tables";
+    if (threads_.size() > 1)
+        std::cerr << ", " << int(each_mb * 10.0 + 0.5) / 10.0 << " MB each";
+    std::cerr << ")\n";
+}
+
+void Search::start(const Board& board) {
+    clear_tt_if_pending();
+    root_            = board;
+    active_          = threads();
+    report_bestmove_ = true;
+    // The tablebase probes of this search (search.h): up to the largest
+    // tables loaded or SyzygyProbeLimit, whichever is smaller.
+    tb_cardinality_  = std::min(Syzygy::largest(), Syzygy::probe_limit);
+    tb_probe_depth_  = Syzygy::probe_depth;
+    // Not ranked until the main thread's search ranks it (go()).
+    tb_root_.ranked  = false;
+    tb_root_.count   = 0;
+    searching_       = true;
+    dispatch(*threads_[0], Job::MAIN);
+}
+
+void Search::stop() {
+    {
+        std::lock_guard<std::mutex> lock(stop_mutex_);
+        TM.stop = true;
+    }
+    stop_cv_.notify_all();
+}
+
+void Search::stop_and_wait() {
+    if (!searching_)
+        return;
+    stop();
+    wait_idle(*threads_[0]);
+    searching_ = false;
+}
+
+SearchResult Search::search(const Board& board, int threads) {
+    clear_tt_if_pending();
+    root_            = board;
+    active_          = std::clamp(threads, 1, this->threads());
+    report_bestmove_ = false;
+    // No tablebase probes: the bench and "precision" search the same tree
+    // with tables loaded or not (search.h).
+    tb_cardinality_  = 0;
+    tb_probe_depth_  = Syzygy::probe_depth;
+    tb_root_.ranked  = false;
+    tb_root_.count   = 0;
+    dispatch(*threads_[0], Job::MAIN);
+    wait_idle(*threads_[0]);
+    return result_;
+}
+
+void Search::new_game() {
+    for (auto& thread : threads_)
+        dispatch(*thread, Job::NEW_GAME);
+    for (auto& thread : threads_)
+        wait_idle(*thread);
+    // The correction tables the workers share, on this thread: every
+    // worker is idle, so the plain writes race with nothing.
+    std::memset(correction_tables_->pawn, 0, sizeof(correction_tables_->pawn));
+    std::memset(correction_tables_->minor, 0, sizeof(correction_tables_->minor));
+    std::memset(correction_tables_->major, 0, sizeof(correction_tables_->major));
+    std::memset(correction_tables_->nonpawn, 0, sizeof(correction_tables_->nonpawn));
+}
+
+void Search::clear_tt_if_pending() {
+    if (searching_ || !TT.clear_pending())
+        return;
+    clear_parts_ = threads();
+    for (auto& thread : threads_)
+        dispatch(*thread, Job::CLEAR_TT);
+    for (auto& thread : threads_)
+        wait_idle(*thread);
+    TT.clear_done();
+}
+
+uint64_t Search::total_nodes() const {
+    uint64_t nodes = threads_[0]->worker->total_nodes();
+    for (int index = 1; index < active_; index++)
+        nodes += threads_[index]->worker->nodes_published();
+    return nodes;
+}
+
+// Called by the main thread's worker in go(), once it knows there is a
+// search to run. Before the helpers start, the signal is cleared and their
+// published counts -- nodes and tablebase hits -- are zeroed -- each helper
+// zeroes its own as it starts, but the main thread may print a line before
+// a helper gets to run, and it would show the last search's counts -- and
+// each helper then takes its own copy of root_.
+void Search::start_helpers() {
+    if (active_ <= 1)
+        return;
+    helpers_stop_.store(false, std::memory_order_relaxed);
+    for (int index = 1; index < active_; index++) {
+        threads_[index]->worker->nodes_published_.store(0, std::memory_order_relaxed);
+        threads_[index]->worker->tbhits_published_.store(0, std::memory_order_relaxed);
+        dispatch(*threads_[index], Job::HELP);
+    }
+}
+
+// Called by the main thread's worker when its search is over, whatever
+// ended it: the helpers see the signal within 2048 nodes (poll_stop()), and
+// wait_idle() returns once each has unwound and published its final count.
+void Search::stop_helpers() {
+    if (active_ <= 1)
+        return;
+    helpers_stop_.store(true, std::memory_order_relaxed);
+    for (int index = 1; index < active_; index++)
+        wait_idle(*threads_[index]);
+}
+
+uint64_t Search::helper_nodes() const {
+    uint64_t nodes = 0;
+    for (int index = 1; index < active_; index++)
+        nodes += threads_[index]->worker->nodes_published();
+    return nodes;
+}
+
+uint64_t Search::helper_tbhits() const {
+    uint64_t hits = 0;
+    for (int index = 1; index < active_; index++)
+        hits += threads_[index]->worker->tbhits_published();
+    return hits;
+}
+
+// A linear scan of the kept moves: it runs at the root alone, once per
+// move there.
+bool Search::root_move_allowed(Move m) const {
+    if (!tb_root_.ranked)
+        return true;
+    return std::find(tb_root_.moves, tb_root_.moves + tb_root_.count, m)
+        != tb_root_.moves + tb_root_.count;
+}
+
+// The tables' verdict as a score (search.h).
+Score Search::tb_root_score() const {
+    return tb_root_.result == Syzygy::Wdl::WIN  ?  SCORE_TB_WIN
+         : tb_root_.result == Syzygy::Wdl::LOSS ? -SCORE_TB_WIN
+         :                                         SCORE_DRAW;
+}
+
+// The vote (search.h has the rules). Every helper is idle when it runs, so
+// every opinion is final.
+Search::VoteResult Search::vote() const {
+    VoteResult result;
+
+    // The threads with an opinion: an iteration completed, a move found.
+    std::vector<int> voters;
+    for (int index = 0; index < active_; index++) {
+        const SearchWorker::RootOpinion& opinion = opinion_of(index);
+        if (opinion.depth > 0 && opinion.move != MOVE_NONE)
+            voters.push_back(index);
+    }
+    if (voters.empty())
+        return result;
+    result.voters = int(voters.size());
+
+    // How many voters chose a thread's move.
+    auto supporters = [&](int thread) {
+        int count = 0;
+        for (int index : voters)
+            if (opinion_of(index).move == opinion_of(thread).move)
+                count++;
+        return count;
+    };
+
+    // The best of some voters by score, then by depth, the lowest thread
+    // on a tie (the candidates come in thread order).
+    auto best_by_score = [&](const std::vector<int>& candidates) {
+        int best = candidates.front();
+        for (int index : candidates) {
+            const SearchWorker::RootOpinion& a = opinion_of(index);
+            const SearchWorker::RootOpinion& b = opinion_of(best);
+            if (a.score > b.score || (a.score == b.score && a.depth > b.depth))
+                best = index;
+        }
+        return best;
+    };
+
+    // A proven win decides alone -- a mate, or a win a tablebase decided --:
+    // the highest score, so the shortest mate, then the nearest tablebase
+    // win.
+    std::vector<int> winning;
+    for (int index : voters)
+        if (opinion_of(index).score >= SCORE_TB_WIN_MIN)
+            winning.push_back(index);
+    if (!winning.empty()) {
+        result.thread     = best_by_score(winning);
+        result.supporters = supporters(result.thread);
+        return result;
+    }
+
+    // The threads proven lost -- mated, or lost by a tablebase -- stay out,
+    // unless every one is: then the longest defence, the highest score,
+    // decides.
+    std::vector<int> pool;
+    for (int index : voters)
+        if (opinion_of(index).score > -SCORE_TB_WIN_MIN)
+            pool.push_back(index);
+    if (pool.empty()) {
+        result.thread     = best_by_score(voters);
+        result.supporters = supporters(result.thread);
+        return result;
+    }
+
+    // The ballots: each thread gives its move (score - worst + offset) *
+    // depth votes, in 64 bits (scores span a few thousand centipawns,
+    // depths up to MAX_PLY). The moves keep the order of their first voter,
+    // so a tie goes to the lowest thread's move.
+    Score worst = opinion_of(pool.front()).score;
+    for (int index : pool)
+        worst = std::min(worst, opinion_of(index).score);
+
+    struct Ballot {
+        Move    move;
+        int64_t votes;
+    };
+    std::vector<Ballot> ballots;
+    for (int index : pool) {
+        const SearchWorker::RootOpinion& opinion = opinion_of(index);
+        const int64_t votes = int64_t(opinion.score - worst + VOTE_SCORE_OFFSET)
+                            * int64_t(opinion.depth);
+        auto it = std::find_if(ballots.begin(), ballots.end(),
+                               [&](const Ballot& b) { return b.move == opinion.move; });
+        if (it == ballots.end())
+            ballots.push_back({opinion.move, votes});
+        else
+            it->votes += votes;
+    }
+    const Ballot* winner = &ballots.front();
+    for (const Ballot& ballot : ballots)
+        if (ballot.votes > winner->votes)
+            winner = &ballot;
+
+    // The thread that reports the winning move: of its voters, the deepest
+    // search, then the highest score, then the lowest thread.
+    int reporter = -1;
+    for (int index : pool) {
+        const SearchWorker::RootOpinion& opinion = opinion_of(index);
+        if (opinion.move != winner->move)
+            continue;
+        if (reporter < 0) {
+            reporter = index;
+            continue;
+        }
+        const SearchWorker::RootOpinion& best = opinion_of(reporter);
+        if (opinion.depth > best.depth
+            || (opinion.depth == best.depth && opinion.score > best.score))
+            reporter = index;
+    }
+    result.thread     = reporter;
+    result.supporters = supporters(reporter);
+    return result;
+}
+
+#ifdef FACON_DEBUG
+// The totals over every worker.
+SearchProfile Search::profile() const {
+    SearchProfile total;
+    for (const auto& thread : threads_)
+        total.add(thread->worker->profile());
+    return total;
+}
+
+void Search::reset_profile() {
+    for (auto& thread : threads_)
+        thread->worker->reset_profile();
+}
+
+// The log of the main thread's worker: a sample of one worker's decisions
+// is already a sample of the search's.
+PruneLog Search::prune_log() const { return threads_[0]->worker->prune_log(); }
+
+void Search::reset_prune_log() {
+    for (auto& thread : threads_)
+        thread->worker->reset_prune_log();
+}
+
+Score Search::quiescence_value(Board& board) {
+    return threads_[0]->worker->quiescence_value(board);
+}
+#endif
 
 // LMR reduction table -- precomputed at startup by init_lmr_table().
 int LMR_table[MAX_PLY][MAX_MOVES];
 
 void init_lmr_table() {
-    // LMR_DIVISOR (2.25) is defined as Search::LMR_DIVISOR in search.h.
-    // Hardcoded here because the init function is not a class member.
-    // If LMR_DIVISOR changes, update this value too.
-    constexpr double divisor = 2.25;
+    // The base reduction (LMR_BASE and LMR_DIVISOR, search.h): the offset
+    // rounds the log-log term to the nearest ply. Depth 0 and move 0 never
+    // reach LMR; their entries stay 0.
     for (int depth = 0; depth < MAX_PLY; depth++) {
         for (int move = 0; move < MAX_MOVES; move++) {
             if (depth < 1 || move < 1)
                 LMR_table[depth][move] = 0;
             else
-                LMR_table[depth][move] = int(std::log(double(depth))
+                LMR_table[depth][move] = int(SearchWorker::LMR_BASE
+                                           + std::log(double(depth))
                                            * std::log(double(move))
-                                           / divisor);
+                                           / SearchWorker::LMR_DIVISOR);
         }
     }
 }
@@ -494,7 +1559,7 @@ void init_lmr_table() {
 //
 // Index 0 unused (depth 0 is quiescence, no LMP). Indices 1..LMP_MAX_DEPTH
 // give the threshold. Beyond LMP_MAX_DEPTH (6), LMP does not apply.
-static constexpr int LMP_TABLE[Search::LMP_MAX_DEPTH + 1] = {
+static constexpr int LMP_TABLE[SearchWorker::LMP_MAX_DEPTH + 1] = {
     0,   // depth 0 (unused -- LMP only applies for depth >= 1)
     8,   // depth 1
     12,  // depth 2
@@ -505,175 +1570,14 @@ static constexpr int LMP_TABLE[Search::LMP_MAX_DEPTH + 1] = {
 };
 
 // =============================================================================
-// STATIC EXCHANGE EVALUATION (SEE)
-// =============================================================================
-// Evaluates a capture by simulating the full exchange sequence on the target
-// square. Returns the material gain (positive) or loss (negative) from the
-// perspective of the side making the initial capture.
-//
-// Algorithm:
-//   1. Record the initial capture value in gain[0].
-//   2. Remove the moving piece from occupancy (may reveal x-ray attackers).
-//   3. Find the cheapest attacker of the defending side on the target square.
-//   4. gain[d] = value_of_piece_just_captured - gain[d-1]  (negamax-style).
-//   5. Remove attacker, recompute attackers, switch sides. Repeat.
-//   6. Propagate backwards: at each step, the side can choose NOT to recapture
-//      if it would make them worse off.
-//
-// Used in quiescence search to prune losing captures (SEE < 0) and in move
-// ordering to distinguish good captures from bad ones.
-
-static int see(const Board& board, Move m) {
-    Square from = from_sq(m);
-    Square to   = to_sq(m);
-
-    // Determine the initial capture value and attacker piece type
-    int gain[64];
-    int d = 0;
-
-    PieceType attacker_type = type_of(board.piece_at(from));
-
-    if (move_type(m) == EN_PASSANT) {
-        gain[d] = PIECE_VALUE[PAWN];
-    } else if (move_type(m) == PROMOTION) {
-        Piece victim = board.piece_at(to);
-        gain[d] = (victim != NO_PIECE ? PIECE_VALUE[type_of(victim)] : 0)
-                + PIECE_VALUE[promotion_type(m)] - PIECE_VALUE[PAWN];
-        attacker_type = promotion_type(m);
-    } else {
-        Piece victim = board.piece_at(to);
-        if (victim == NO_PIECE) return 0;
-        gain[d] = PIECE_VALUE[type_of(victim)];
-    }
-
-    // Build occupancy with the moving piece removed from its origin
-    Bitboard occ = board.occupancy();
-    occ ^= (1ULL << from);
-
-    // For en passant, also remove the captured pawn from occupancy
-    if (move_type(m) == EN_PASSANT) {
-        Square ep_captured = (board.side_to_move == WHITE)
-                           ? Square(to - 8) : Square(to + 8);
-        occ ^= (1ULL << ep_captured);
-    }
-
-    // Get all attackers to the target square with updated occupancy
-    Bitboard attackers = board.all_attackers_to(to, occ) & occ;
-
-    // The opponent recaptures first
-    Color side = ~board.side_to_move;
-
-    while (true) {
-        d++;
-
-        // Find attackers belonging to the current side
-        Bitboard side_attackers = attackers & board.by_color[side];
-        if (!side_attackers) break;
-
-        // Find the cheapest attacker (PAWN < KNIGHT < BISHOP < ROOK < QUEEN < KING).
-        // The cheapest-first order is what makes the exchange optimal: a side
-        // always recaptures with its least valuable piece to minimize what it
-        // risks losing on the next recapture.
-        PieceType pt;
-        for (pt = PAWN; pt <= KING; pt = PieceType(pt + 1)) {
-            if (side_attackers & board.pieces[pt]) break;
-        }
-
-        // King-capture legality guard.
-        // A king may capture on the target square ONLY if the opposing side has
-        // no remaining attacker there: capturing into a defended square would
-        // move the king into check, which is illegal. The cheapest-attacker
-        // loop above selects the king only when it is this side's sole
-        // remaining attacker (every cheaper piece type was already exhausted),
-        // so reaching this point with pt == KING means the king is the only
-        // piece that could perform this recapture. If the opponent still
-        // attacks the square, that recapture cannot happen and the exchange
-        // ends here -- with no king capture counted.
-        //
-        // Without this guard the swap-off wrongly lets the king recapture into
-        // a defended square. Because PIECE_VALUE[KING] is 0, the phantom king
-        // capture then produces a spuriously negative SEE for the original
-        // move. Concrete example: White Re2 (with Re1 behind it as an x-ray
-        // defender) takes a black pawn on e5 defended only by the black king on
-        // e6. The real value is +100 (White wins the pawn cleanly, since Kxe5
-        // is illegal -- e5 stays covered by Re1). Without the guard SEE assumes
-        // Kxe5, then Rxe5, and reports -400 (as if White loses the rook). That
-        // wrong negative would order the capture as a losing capture and, worse,
-        // prune it in quiescence -- making the engine blind to a sound tactic.
-        // The guard yields the correct +100.
-        //
-        // Break safety: d was incremented at the top of this iteration but
-        // gain[d] has NOT been written yet. The backward-propagation loop below
-        // starts with `--d`, so it reads gain[d-1] downward and never touches
-        // the unwritten gain[d]. Breaking here is therefore safe and leaves
-        // gain[] consistent.
-        //
-        // Like all simple SEE, this still ignores pins (a pinned defender is
-        // treated as a real defender even when it cannot legally recapture).
-        // Pin-awareness is a separate, larger approximation not addressed here.
-        if (pt == KING && (attackers & board.by_color[~side]))
-            break;
-
-        // Negamax gain: the value of the piece we just captured minus what the
-        // previous side stood to gain. Subtracting the previous gain expresses
-        // the alternating nature of the exchange (each capture is a response to
-        // the last), so a positive gain[d] means this recapture is favorable
-        // for the side to move at this step.
-        gain[d] = PIECE_VALUE[attacker_type] - gain[d - 1];
-
-        // Pruning: if even capturing for free can't beat the current best,
-        // stop early (the side to move will choose not to recapture)
-        if (std::max(-gain[d - 1], gain[d]) < 0) break;
-
-        attacker_type = pt;
-
-        // Remove the cheapest attacker from occupancy (x-ray discovery)
-        occ ^= (1ULL << lsb(side_attackers & board.pieces[pt]));
-
-        // Recompute attackers with the new occupancy
-        attackers = board.all_attackers_to(to, occ) & occ;
-
-        side = ~side;
-    }
-
-    // Propagate backwards: at each ply, the capturing side chooses the best
-    // option between capturing (gain[d]) and not capturing (-gain[d-1]).
-    while (--d) {
-        gain[d - 1] = -std::max(-gain[d - 1], gain[d]);
-    }
-
-    return gain[0];
-}
-
-// =============================================================================
 // MOVE ORDERING
 // =============================================================================
-// Alpha-beta efficiency depends heavily on searching good moves first.
-// We assign a score to each move and sort by descending score before searching.
-
-// MVV-LVA table indexed by [attacker piece type][victim piece type].
-// Higher value = search this capture first.
-// Example: PxQ (pawn captures queen) scores 505, QxP scores 101.
-static const int MVV_LVA[7][7] = {
-    // victim:    x    P    N    B    R    Q    K
-    {  0,   0,   0,   0,   0,   0,   0  },  // attacker: none
-    {  0, 105, 205, 305, 405, 505, 605  },  // attacker: P
-    {  0, 104, 204, 304, 404, 504, 604  },  // attacker: N
-    {  0, 103, 203, 303, 403, 503, 603  },  // attacker: B
-    {  0, 102, 202, 302, 402, 502, 602  },  // attacker: R
-    {  0, 101, 201, 301, 401, 501, 601  },  // attacker: Q
-    {  0, 100, 200, 300, 400, 500, 600  },  // attacker: K
-};
-
-constexpr int ORDER_TT_MOVE = 1000000;  // Always search TT move first
-// Captures: split by SEE into GOOD (above killers) and BAD (below quiets).
-// ORDER_CAPTURE_GOOD/BAD are class-scope constants in search.h.
-constexpr int ORDER_KILLER1 =   90000;  // Most recent killer for this ply
-constexpr int ORDER_KILLER2 =   80000;  // Second killer for this ply
-// Quiet moves: two-sided history entries live in [-HISTORY_MAX, HISTORY_MAX];
-// move_score() maps them into the same [0, HISTORY_MAX] band as before
-// (HISTORY_MAX/2 + entry/2), so killers and countermove still outrank every
-// quiet and bad captures (-100000 base) still sit below.
+// Alpha-beta efficiency depends heavily on searching good moves first. The
+// order itself is the move pickers' business (movepick.h): negamax() and
+// quiescence() take their moves from them one at a time, best first. What
+// stays here is the search's side of it: the killers stored below, and the
+// history, countermove and continuation-history updates at every beta
+// cutoff in negamax().
 
 // How many searched-but-failed quiets negamax remembers per node for the
 // history malus. Past the first 64 the ordering signal no longer
@@ -686,106 +1590,122 @@ constexpr int QUIETS_TRIED_CAP = 64;
 // engine extends the soft time limit to search for a better response.
 constexpr int SCORE_DROP_THRESHOLD = 30;
 
-int Search::move_score(const Board& board, Move m,
-                        Move tt_move, Move countermove,
-                        int (*ch_row)[64], int ply) const {
-    if (m == tt_move) return ORDER_TT_MOVE;
-
-    Square to     = to_sq(m);
-    Piece  victim = board.piece_at(to);
-
-    // Captures and en passant: use SEE to split into GOOD (winning or
-    // even exchanges) vs BAD (losing exchanges). GOOD captures are tried
-    // before killers; BAD captures are tried after all quiet moves.
-    if (victim != NO_PIECE || move_type(m) == EN_PASSANT) {
-        Piece attacker = board.piece_at(from_sq(m));
-        int   att_type = type_of(attacker);
-        int   vic_type = (move_type(m) == EN_PASSANT) ? PAWN : type_of(victim);
-        int   mvv_lva  = MVV_LVA[att_type][vic_type];
-
-        // Optimization: skip SEE for "obviously good" captures where the
-        // attacker is no more valuable than the victim. PxQ, NxQ, BxR etc.
-        // are always GOOD even if the attacker is recaptured -- the trade
-        // is favorable. SEE is computed only when att_value > vic_value
-        // and the result could be a losing trade.
-        if (PIECE_VALUE[att_type] <= PIECE_VALUE[vic_type]) {
-            return ORDER_CAPTURE_GOOD + mvv_lva;
-        }
-
-        // Attacker more valuable than victim: SEE may reveal a losing trade.
-        if (see(board, m) >= 0) {
-            return ORDER_CAPTURE_GOOD + mvv_lva;
-        }
-        return ORDER_CAPTURE_BAD + mvv_lva;
-    }
-
-    // Promotions: treat like a good capture (queen promotion almost always best)
-    if (move_type(m) == PROMOTION)
-        return ORDER_CAPTURE_GOOD + 50;
-
-    // Killer moves: quiet moves that previously caused a beta cutoff at this ply.
-    // Only checked for quiet moves -- captures are already handled above.
-    if (m == killers_[ply][0]) return ORDER_KILLER1;
-    if (m == killers_[ply][1]) return ORDER_KILLER2;
-
-    // Countermove: the quiet move that previously refuted the opponent's
-    // last move (looked up by the caller from countermoves_[piece][to]).
-    // MOVE_NONE means no relevant countermove exists; in that case the
-    // comparison m == MOVE_NONE is also false because m is a generated
-    // move (not MOVE_NONE), so this branch correctly falls through.
-    if (m == countermove) return ORDER_COUNTERMOVE;
-
-    // History heuristic: quiet moves are ordered by their combined two-sided
-    // histories -- the butterfly (from->to in general) plus the continuation
-    // history for this node's previous move (this reply in this context),
-    // weighted 1:1. Each lives in [-HISTORY_MAX, HISTORY_MAX], so the sum
-    // lives in [-2*HISTORY_MAX, 2*HISTORY_MAX] and the /4 compresses it into
-    // the same [0, HISTORY_MAX] ordering band the tier layout always assumed
-    // -- killers and countermove stay above, bad captures stay below. With a
-    // null row (root, after a null move) the butterfly alone is compressed a
-    // little tighter; relative order among quiets is unaffected.
-    Color us = board.side_to_move;
-    int   h  = history_[us][from_sq(m)][to_sq(m)];
-    if (ch_row != nullptr)
-        h += ch_row[board.piece_at(from_sq(m))][to_sq(m)];
-    return HISTORY_MAX / 2 + h / 4;
-}
-
-void Search::sort_moves(const Board& board, MoveList& moves,
-                         int start, Move tt_move, Move countermove,
-                         int (*ch_row)[64], int ply) const {
-    // Score all moves once into a parallel array, then selection-sort
-    // using the precomputed scores. Previously move_score() was called
-    // per comparison (O(n^2) calls); now it is called once per move (O(n)).
-    int scores[MAX_MOVES];
-    for (int i = start; i < moves.count; i++)
-        scores[i] = move_score(board, moves.moves[i], tt_move, countermove,
-                               ch_row, ply);
-
-    // Selection sort: find the highest-scored move and swap it to position i.
-    // O(n^2) comparisons but only O(n) score computations. Fast enough for
-    // move lists of ~30-50 moves per node.
-    for (int i = start; i < moves.count; i++) {
-        int best_idx   = i;
-        int best_score = scores[i];
-
-        for (int j = i + 1; j < moves.count; j++) {
-            if (scores[j] > best_score) {
-                best_score = scores[j];
-                best_idx   = j;
-            }
-        }
-        std::swap(moves.moves[i], moves.moves[best_idx]);
-        std::swap(scores[i], scores[best_idx]);
-    }
-}
-
-void Search::store_killer(Move m, int ply) {
+void SearchWorker::store_killer(Move m, int ply) {
     // Don't store the same move twice -- it's already in slot 0
     if (m == killers_[ply][0]) return;
     // Shift the current best killer to slot 1, store the new one in slot 0
     killers_[ply][1] = killers_[ply][0];
     killers_[ply][0] = m;
+}
+
+// =============================================================================
+// TT STORE
+// =============================================================================
+// See search.h. The outcome is counted at SearchProfile::TT_STORE_EMPTY plus
+// its rank in TTStore: the two lists are in the same order (static_assert at
+// the profile report, below). In a release build the counter line is gone
+// and nothing reads the outcome, hence [[maybe_unused]].
+
+void SearchWorker::tt_store(uint64_t key, Move move, Score score, Score eval,
+                            int depth, BoundType bound, int ply) {
+    [[maybe_unused]] const TTStore outcome =
+        TT.store(key, move, score, eval, depth, bound, ply);
+    PROFILE_COUNT_AT(SearchProfile::TT_STORE_EMPTY + int(outcome));
+}
+
+// =============================================================================
+// THE EVALUATION IN USE
+// =============================================================================
+// See search.h: the raw evaluation plus its correction, clamped below the
+// tablebase scores and the mates.
+
+inline Score SearchWorker::eval_in_use(Score raw) const {
+    return std::clamp(raw, -EVAL_LIMIT, EVAL_LIMIT);
+}
+
+// =============================================================================
+// CORRECTION HISTORY
+// =============================================================================
+// See search.h (CorrectionTables and corr_move_).
+
+// A position table's entry for a key is found by the side to move and the
+// key's top CORRECTION_INDEX_BITS bits. Zobrist keys are uniform in every
+// bit; the top ones keep the pawn table's collisions apart from those of
+// the pawn-structure cache, which indexes pawn_hash by its low bits
+// (eval.cpp).
+inline int SearchWorker::correction_index(uint64_t key) {
+    return int(key >> (64 - CORRECTION_INDEX_BITS));
+}
+
+// A shared entry, read as a relaxed atomic (see CorrectionTables in
+// search.h).
+static inline int load_correction(const int16_t& entry) {
+    return __atomic_load_n(&entry, __ATOMIC_RELAXED);
+}
+
+inline int SearchWorker::correction(const Board& board, int ply,
+                                    bool with_moves) const {
+    const Color us = board.side_to_move;
+    int sum = load_correction(corr_.pawn[us][correction_index(board.pawn_hash)])
+            + load_correction(corr_.minor[us][correction_index(board.minor_hash)])
+            + load_correction(corr_.major[us][correction_index(board.major_hash)]);
+    for (int c = 0; c < 2; c++)
+        sum += load_correction(corr_.nonpawn[c][us]
+                                            [correction_index(board.nonpawn_hash[c])]);
+    if (with_moves) {
+        // The move just played and, from the second ply on, the one before
+        // it -- each when there was one (not at the root, not a null move).
+        if (corr_prev_to_[ply] >= 0)
+            sum += corr_move_[0][corr_prev_piece_[ply]][corr_prev_to_[ply]];
+        if (ply >= 1 && corr_prev_to_[ply - 1] >= 0)
+            sum += corr_move_[1][corr_prev_piece_[ply - 1]]
+                                [corr_prev_to_[ply - 1]];
+    }
+    // Integer division, rounding toward zero: a correction smaller than a
+    // centipawn is none.
+    return sum / CORRECTION_SCALE;
+}
+
+// The gravity update of one entry (see update_correction() in search.h):
+// step pushes it, and the entry's own size, in proportion to the step,
+// pulls it back toward zero, which keeps it within +/-CORRECTION_LIMIT.
+// The entry is read and written as a relaxed atomic -- a shared one may be
+// updated by another thread at the same time, and one of the two updates
+// is then lost -- and each worker's own move tables go through the same
+// path, which costs them nothing (plain moves on x86-64).
+inline void SearchWorker::correction_gravity(int16_t& entry, int step) {
+    const int old = __atomic_load_n(&entry, __ATOMIC_RELAXED);
+    __atomic_store_n(&entry,
+                     int16_t(old + step - old * std::abs(step) / CORRECTION_LIMIT),
+                     __ATOMIC_RELAXED);
+}
+
+void SearchWorker::update_correction(const Board& board, int ply,
+                                     int residual, int depth) {
+    // The step grows with the depth: a deeper search's result says more
+    // about the position. A miss counts up to CORRECTION_RESIDUAL_MAX -- a
+    // larger one is more likely tactics than a misjudged arrangement -- and
+    // a step up to CORRECTION_STEP_MAX, a quarter of an entry's range, so
+    // that no single result swings a table.
+    const int step = std::clamp(std::clamp(residual, -CORRECTION_RESIDUAL_MAX,
+                                           CORRECTION_RESIDUAL_MAX)
+                                    * depth / CORRECTION_DEPTH_DIVISOR,
+                                -CORRECTION_STEP_MAX, CORRECTION_STEP_MAX);
+    // The same entries correction(..., true) reads.
+    const Color us = board.side_to_move;
+    correction_gravity(corr_.pawn[us][correction_index(board.pawn_hash)], step);
+    correction_gravity(corr_.minor[us][correction_index(board.minor_hash)], step);
+    correction_gravity(corr_.major[us][correction_index(board.major_hash)], step);
+    for (int c = 0; c < 2; c++) {
+        const int index = correction_index(board.nonpawn_hash[c]);
+        correction_gravity(corr_.nonpawn[c][us][index], step);
+    }
+    if (corr_prev_to_[ply] >= 0)
+        correction_gravity(corr_move_[0][corr_prev_piece_[ply]]
+                                        [corr_prev_to_[ply]], step);
+    if (ply >= 1 && corr_prev_to_[ply - 1] >= 0)
+        correction_gravity(corr_move_[1][corr_prev_piece_[ply - 1]]
+                                        [corr_prev_to_[ply - 1]], step);
 }
 
 // =============================================================================
@@ -797,83 +1717,329 @@ void Search::store_killer(Move m, int ply) {
 // immediate recapture.
 //
 // Uses "stand pat": if the static eval already exceeds beta, we assume the
-// side to move can maintain this score and prune immediately.
+// side to move can maintain this score and prune immediately. That
+// assumption -- the side could stop capturing and keep the evaluation --
+// needs a quiet move that keeps it, and a side in check has none to spare:
+// every move it makes must answer the check, and it may have none. Such a
+// node goes to quiescence_evasions() below, which searches the evasions
+// instead of standing pat.
+//
+// The transposition table serves quiescence as it serves negamax(): a
+// stored result for this position ends the node when its bound settles the
+// window, and a node that searched its moves stores what it found. Any
+// stored result is deep enough for that cutoff, since quiescence searches
+// at depth 0. Its own results are stored at depth 0 -- below every result
+// of the main search, which stores depth 1 and up -- and never at depth -1,
+// as some engines mark them: the TT's depth field is unsigned (tt.h), and
+// -1 would read as 255, an entry deep enough to cut off anywhere.
+//
+// Fail-soft: every return is the best score the node found -- the stand pat
+// or a move's score -- even outside the window, never alpha or beta in its
+// place. A score above beta is a tighter lower bound than beta itself, and
+// one below alpha a tighter upper bound: better for the caller, which
+// stores what it gets back, and for this node's own TT entry.
 
-Score Search::quiescence(Board& board, Score alpha, Score beta, int ply) {
+Score SearchWorker::quiescence(Board& board, Score alpha, Score beta, int ply) {
     // If the search was aborted (time expired), return immediately so the
     // entire call stack unwinds cleanly without corrupting the board state.
     if (abort_search_) return 0;
 
     stats_.qnodes++;
+    PROFILE_COUNT(QNODES);
 
     // Track the maximum depth reached including quiescence for seldepth reporting
     if (ply > stats_.seldepth) stats_.seldepth = ply;
 
-    // Time check: every 2048 quiescence nodes to minimize overhead.
+    // Stop check: every 2048 quiescence nodes to minimize overhead, the
+    // same poll_stop() as negamax()'s.
     // Uses stats_.qnodes (not stats_.nodes) because stats_.nodes is only
     // incremented in negamax(). During long tactical sequences, negamax()
     // is never re-entered, so stats_.nodes stays fixed and a nodes-based
     // check here would never fire. Using qnodes ensures the check triggers
     // regularly regardless of how deep the capture search goes.
-    if ((stats_.qnodes & 2047) == 0 && TM.should_stop()) {
+    if ((stats_.qnodes & 2047) == 0 && poll_stop()) {
         abort_search_ = true;
         return 0;
     }
 
-    // Stand pat: assume we can always do at least as well as the static eval
-    Score stand_pat = evaluate(board);
-    if (stand_pat >= beta) return beta;
+    // Node limit ("go nodes N"): same per-node check as in negamax().
+    if (node_limit_ && stats_.nodes + stats_.qnodes >= node_limit_) {
+        abort_search_ = true;
+        return 0;
+    }
+
+    // In check: no stand pat (see above). One attack test per node; the
+    // check usually comes from the capture that led here.
+    if (board.in_check()) {
+        PROFILE_COUNT(Q_IN_CHECK);
+        return quiescence_evasions(board, alpha, beta, ply);
+    }
+
+    // The static evaluation (the evaluation in use, see eval_in_use())
+    // first, the TT probe after it. The probe reads the bucket the parent
+    // asked for right after its make_move() (TT.prefetch(), tt.h), and the
+    // evaluation gives that memory access the time to arrive, so the probe
+    // seldom waits for it. Probing first would let a hit reuse the stored
+    // evaluation, but hits are few at quiescence nodes and the wait comes at
+    // every one: measured slower overall. The raw evaluation is what a
+    // store below keeps, as negamax() keeps it. The stand pat is corrected
+    // (correction(), search.h) by the five position tables: quiescence does
+    // not keep the moves that led to its nodes, which the two move tables
+    // need.
+    const Score raw_eval  = evaluate(board, eval_ctx_);
+    Score       stand_pat = eval_in_use(raw_eval + correction(board, ply, false));
+
+    TTData tt_data;
+    if (TT.probe(board.hash, tt_data)) {
+        PROFILE_COUNT(Q_TT_HITS);
+        const Score tt_score = score_from_tt(tt_data.score, ply);
+
+        // A stored result whose bound settles the window ends the node, as
+        // in negamax(), at any depth (see above). Quiescence never runs at
+        // the root, which negamax() keeps from cutting off, nor at the ply
+        // of a singular verification, whose depth is never 0.
+        if (   tt_data.bound == BOUND_EXACT
+            || (tt_data.bound == BOUND_LOWER && tt_score >= beta)
+            || (tt_data.bound == BOUND_UPPER && tt_score <= alpha))
+        {
+            PROFILE_COUNT(Q_TT_CUTOFFS);
+            return tt_score;
+        }
+
+        // Otherwise the stored score still refines the stand pat, as it
+        // refines negamax()'s static evaluation: a lower bound above it
+        // raises it, an upper bound below it lowers it. A search of this
+        // position knew better than the bare evaluation.
+        if (   (tt_data.bound == BOUND_LOWER && tt_score > stand_pat)
+            || (tt_data.bound == BOUND_UPPER && tt_score < stand_pat))
+            stand_pat = tt_score;
+    }
+
+    // Stand pat: assume we can always do at least as well as the static
+    // eval -- refined by the TT above, when the table knew better. A stand
+    // pat cutoff is not stored: nothing was searched, and storing those --
+    // about half of the quiescence nodes -- crowded the table enough to
+    // cost more nodes than they saved (measured).
+    if (stand_pat >= beta) {
+        PROFILE_COUNT(Q_STAND_PAT_CUTS);
+        return stand_pat;
+    }
+
+    // The window's lower end as the node received it: the bound of the
+    // result stored below is measured against it.
+    const Score orig_alpha = alpha;
     if (stand_pat > alpha) alpha = stand_pat;
 
     // Hard limit to prevent stack overflow in extreme positions
     if (ply >= MAX_PLY - 1) return stand_pat;
 
-    MoveList captures;
-    generate_captures(board, captures);
-    // Killers are irrelevant in quiescence (captures only) -- pass ply anyway
-    // for interface consistency but killer slots will never match captures.
-    // Countermove is also irrelevant (captures use MVV-LVA), so pass MOVE_NONE.
-    sort_moves(board, captures, 0, MOVE_NONE, MOVE_NONE, nullptr, ply);
-
-    for (int i = 0; i < captures.count; i++) {
-        Move m = captures.moves[i];
-
-        // SEE pruning: skip captures with a negative exchange value.
-        // A losing capture (e.g. QxP where the pawn is defended) wastes time
-        // exploring a line that will fail low. Quiet queen promotions (no
-        // victim on the target square) are exempt -- they are always good.
-        // Shortcut: if the victim is worth >= the attacker, the capture is
-        // always winning or equal -- skip the full SEE computation.
-        if (board.piece_at(to_sq(m)) != NO_PIECE) {
-            PieceType vic = type_of(board.piece_at(to_sq(m)));
-            PieceType att = type_of(board.piece_at(from_sq(m)));
-            if (PIECE_VALUE[vic] < PIECE_VALUE[att] && see(board, m) < 0)
-                continue;
-        }
-
+    // The moves: captures and queen promotions, best first (MVV-LVA), from
+    // a CapturePicker (movepick.h). It hands out only the moves that do not
+    // lose material and drops the rest by static exchange evaluation: a
+    // losing capture (e.g. QxP where the pawn is defended) would waste time
+    // on a line that fails low. Quiet queen promotions are always handed
+    // out; underpromotions are never generated here.
+    CapturePicker picker(board);
+    Score best      = stand_pat;  // the best score so far (fail-soft)
+    Move  best_move = MOVE_NONE;  // the move that raised alpha, if any did
+    Move  m;
+    while ((m = picker.next()) != MOVE_NONE) {
         board.make_move(m);
 
+        // The child's TT bucket, asked for as soon as its key is known: the
+        // legality test and the child's evaluation run while it comes from
+        // memory, and the child's probe finds it in cache (prefetch(),
+        // tt.h). An illegal move wastes one prefetch.
+        TT.prefetch(board.hash);
+
         // Legality check: does the move leave our king in check?
-        // Same make/unmake approach as negamax -- avoids the ~16 KB Board
+        // Same make/unmake approach as negamax -- avoids the ~33 KB Board
         // copy that is_legal() would perform (Board embeds a 1024-entry
-        // history array).
+        // history array of 32-byte StateInfo entries).
         if (board.is_attacked(board.king_square(~board.side_to_move),
                               board.side_to_move)) {
             board.unmake_move(m);
             continue;
         }
 
+        PROFILE_COUNT(Q_MOVES);
         Score score = -quiescence(board, -beta, -alpha, ply + 1);
         board.unmake_move(m);
 
         // Propagate abort up the call stack
         if (abort_search_) return 0;
 
-        if (score >= beta) return beta;
-        if (score > alpha) alpha = score;
+        if (score > best) {
+            best = score;
+            if (score > alpha) {
+                best_move = m;
+                if (score >= beta) {
+                    // A cutoff: the score is a lower bound, stored with the
+                    // move that produced it.
+                    PROFILE_COUNT(Q_CUTOFFS);
+                    PROFILE_COUNT(Q_TT_STORES);
+                    tt_store(board.hash, m, score, raw_eval, 0, BOUND_LOWER, ply);
+                    return score;
+                }
+                alpha = score;
+            }
+        }
     }
 
-    return alpha;
+    // Every move searched. The score is exact when it lies above the
+    // window's lower end -- the stand pat counts, when it raised alpha and
+    // no capture did better: this node's captures are then all searched --
+    // and an upper bound otherwise. With no move that raised alpha, the
+    // store keeps the move already stored for this position (TT.store()).
+    PROFILE_COUNT(Q_TT_STORES);
+    tt_store(board.hash, best_move, best, raw_eval, 0,
+             best > orig_alpha ? BOUND_EXACT : BOUND_UPPER, ply);
+    return best;
+}
+
+// =============================================================================
+// QUIESCENCE SEARCH IN CHECK
+// =============================================================================
+// The side to move is in check: no stand pat, every legal evasion is
+// searched -- captures of the checking piece, blocks and king moves alike,
+// best first from a MovePicker in evasion mode (movepick.h), the TT move
+// first when the table has one, without killers, which quiescence does not
+// keep -- and a side with no legal move is mated. The TT is probed and
+// stored as in quiescence(), fail-soft the same way, at depth 0; a node in
+// check has no evaluation, and its entry records EVAL_NONE, as negamax()
+// records for its nodes in check. Evasions are not pruned: the point is to
+// find mates and forced replies, and a node in check rarely has more than a
+// few legal moves.
+//
+// Kept out of line ([[gnu::noinline]]): the picker holds a full move list
+// and its scores, about 2 KB, which only the plies in check need. Inlined
+// into quiescence(), its only caller, it would grow the stack frame of
+// every quiescence ply.
+
+[[gnu::noinline]] Score SearchWorker::quiescence_evasions(Board& board, Score alpha,
+                                                          Score beta, int ply) {
+    // A position already reached in this line is a draw, as in negamax().
+    // Evasions can be quiet, and a quiet evasion can give check in turn, so
+    // a line of checks answered with checks could otherwise cycle until the
+    // ply limit; testing here, at the positions in check, is enough to end
+    // any such cycle. The 50-move rule is not tested: the clock restarts at
+    // the capture or promotion that brings quiescence into check, and
+    // reaching 100 would take a line of 100 quiet evasions, each one giving
+    // check. Tested before the TT, which knows nothing of the line.
+    if (board.is_repetition())
+        return SCORE_DRAW;
+
+    // Hard limit to prevent stack overflow: no room for the evasions, so
+    // the static evaluation is the best estimate left, as in negamax().
+    if (ply >= MAX_PLY - 1)
+        return eval_in_use(evaluate(board, eval_ctx_));
+
+    // The TT, as in quiescence(): a stored result whose bound settles the
+    // window ends the node. Otherwise its move is searched first -- if the
+    // generator could produce it here: the picker plays the TT move without
+    // generating it, so it must pass is_pseudo_legal() (movegen.h), as in
+    // negamax().
+    Move   tt_move = MOVE_NONE;
+    TTData tt_data;
+    if (TT.probe(board.hash, tt_data)) {
+        PROFILE_COUNT(Q_TT_HITS);
+        const Score tt_score = score_from_tt(tt_data.score, ply);
+        if (   tt_data.bound == BOUND_EXACT
+            || (tt_data.bound == BOUND_LOWER && tt_score >= beta)
+            || (tt_data.bound == BOUND_UPPER && tt_score <= alpha))
+        {
+            PROFILE_COUNT(Q_TT_CUTOFFS);
+            return tt_score;
+        }
+        tt_move = tt_data.move;
+        if (tt_move != MOVE_NONE && !is_pseudo_legal(board, tt_move))
+            tt_move = MOVE_NONE;
+    }
+
+    MovePicker picker(board, true, tt_move, MOVE_NONE, MOVE_NONE, MOVE_NONE,
+                      history_[board.side_to_move], nullptr);
+    const Score orig_alpha  = alpha;            // see quiescence()
+    int         legal_count = 0;
+    Score       best        = -SCORE_INFINITE;  // raised by the first legal move
+    Move        best_move   = MOVE_NONE;
+    Move        m;
+    while ((m = picker.next()) != MOVE_NONE) {
+        board.make_move(m);
+
+        // The child's TT bucket, asked for at once (prefetch(), tt.h).
+        TT.prefetch(board.hash);
+
+        // Legality check, as in quiescence(): an evasion can still leave
+        // the king attacked -- a king move to an attacked square, a capture
+        // or a block by a pinned piece.
+        if (board.is_attacked(board.king_square(~board.side_to_move),
+                              board.side_to_move)) {
+            board.unmake_move(m);
+            continue;
+        }
+
+        legal_count++;
+        PROFILE_COUNT(Q_MOVES);
+        Score score = -quiescence(board, -beta, -alpha, ply + 1);
+        board.unmake_move(m);
+
+        // Propagate abort up the call stack
+        if (abort_search_) return 0;
+
+        if (score > best) {
+            best = score;
+            if (score > alpha) {
+                best_move = m;
+                if (score >= beta) {
+                    PROFILE_COUNT(Q_CUTOFFS);
+                    PROFILE_COUNT(Q_TT_STORES);
+                    tt_store(board.hash, m, score, Score(EVAL_NONE), 0,
+                             BOUND_LOWER, ply);
+                    return score;
+                }
+                alpha = score;
+            }
+        }
+    }
+
+    // No legal move in check: mated here, scored as negamax() scores it --
+    // and, as there, returned without a store.
+    if (legal_count == 0)
+        return -SCORE_MATE + ply;
+
+    // Every evasion searched: the bound as in quiescence().
+    PROFILE_COUNT(Q_TT_STORES);
+    tt_store(board.hash, best_move, best, Score(EVAL_NONE), 0,
+             best > orig_alpha ? BOUND_EXACT : BOUND_UPPER, ply);
+    return best;
+}
+
+// =============================================================================
+// LEGAL MOVE TEST (for the 50-move rule)
+// =============================================================================
+// True if the side to move has at least one legal move. It tries the
+// pseudo-legal moves with the search's own legality test -- make the move,
+// see whether the mover's king is attacked, unmake -- and stops at the first
+// that passes. negamax() calls it only at the 50-move limit, for a side in
+// check: there the answer separates a draw from a mate. That node is rare
+// (none in a bench search), so a full generation is fine.
+//
+// Kept out of line ([[gnu::noinline]]) because its move list is 1 KB: inlined
+// into negamax(), its only caller, it could enlarge the stack frame of every
+// negamax() call, one frame per ply of the search.
+[[gnu::noinline]] static bool has_legal_move(Board& board) {
+    MoveList moves;
+    generate_all_moves(board, moves);
+    for (int i = 0; i < moves.count; i++) {
+        const Move m = moves.moves[i];
+        board.make_move(m);
+        const bool legal = !board.is_attacked(board.king_square(~board.side_to_move),
+                                              board.side_to_move);
+        board.unmake_move(m);
+        if (legal)
+            return true;
+    }
+    return false;
 }
 
 // =============================================================================
@@ -886,26 +2052,49 @@ Score Search::quiescence(Board& board, Score alpha, Score beta, int ply) {
 // Beta  = best score the opponent is guaranteed so far
 // If score >= beta, the opponent won't allow this position -- prune.
 
-Score Search::negamax(Board& board, Score alpha, Score beta,
-                       int depth, int ply, bool do_null, Move prev_move) {
+Score SearchWorker::negamax(Board& board, Score alpha, Score beta,
+                            int depth, int ply, bool do_null, Move prev_move,
+                            bool cut_node) {
     // If the search was aborted (time expired), return immediately so the
     // entire call stack unwinds cleanly without corrupting the board state.
     if (abort_search_) return 0;
 
     stats_.nodes++;
+    PROFILE_COUNT(NODES);
 
     // Initialize PV length for this ply. Must be done before any early return
     // that could leave pv_length_[ply] stale from a previous search iteration.
     pv_length_[ply] = 0;
 
-    // Time check: every 2048 negamax nodes to minimize overhead.
+    // The move that led here, for the correction history's move tables
+    // (search.h): the piece now on its destination, and the destination;
+    // -1 when there is none (the root, a null move). This node reads it,
+    // and its children read it as the move before theirs.
+    corr_prev_to_[ply]    = prev_move != MOVE_NONE ? int(to_sq(prev_move)) : -1;
+    corr_prev_piece_[ply] = prev_move != MOVE_NONE
+                          ? int(board.piece_at(to_sq(prev_move))) : 0;
+
+    // Stop check: every 2048 negamax nodes to minimize overhead. poll_stop()
+    // asks the main thread's question -- the time manager's hard limit,
+    // "stop", the node limit shared with the helpers -- or a helper's -- the
+    // main thread's signal -- and publishes the node count on the way.
     // Note: quiescence() has its own identical check using stats_.qnodes,
     // because stats_.nodes is never incremented there -- during deep tactical
     // sequences the negamax counter is frozen and this check would never fire.
     // Set the abort flag instead of returning directly -- this ensures every
     // level of the call stack sees the flag and returns, so all make_move()
     // calls are matched by unmake_move() calls and the board stays consistent.
-    if ((stats_.nodes & 2047) == 0 && TM.should_stop()) {
+    if ((stats_.nodes & 2047) == 0 && poll_stop()) {
+        abort_search_ = true;
+        return 0;
+    }
+
+    // Node limit ("go nodes N"): checked at every node, not every 2048, so
+    // the search stops when the total count (main search plus quiescence)
+    // reaches the limit. Same abort path as the clock: the flag unwinds the
+    // stack, and every later node returns at its first line without being
+    // counted.
+    if (node_limit_ && stats_.nodes + stats_.qnodes >= node_limit_) {
         abort_search_ = true;
         return 0;
     }
@@ -914,16 +2103,19 @@ Score Search::negamax(Board& board, Score alpha, Score beta,
     // HEARTBEAT_INTERVAL_MS, print a status line. Uses last_heartbeat_ms_,
     // not last_output_ms_ -- currmove lines must not reset this timer, since
     // they carry no status info and would otherwise suppress the heartbeat
-    // during long iterations with many root moves.
-    if ((stats_.nodes & 2047) == 0) {
+    // during long iterations with many root moves. The main thread's alone,
+    // with the nodes of every thread: the helpers print nothing.
+    if ((stats_.nodes & 2047) == 0 && index_ == 0) {
         int64_t now = TM.elapsed_ms();
         if (now - last_heartbeat_ms_ >= HEARTBEAT_INTERVAL_MS) {
-            uint64_t total_nodes = stats_.nodes + stats_.qnodes;
-            int nps = (now > 0) ? int(total_nodes * 1000 / now) : 0;
+            uint64_t total_nodes = search_nodes();
+            uint64_t nps = (now > 0) ? total_nodes * 1000 / uint64_t(now) : 0;
             std::cout << "info depth "  << current_depth_
                       << " nodes "      << total_nodes
-                      << " nps "        << nps
-                      << " time "       << now
+                      << " nps "        << nps;
+            if (pool_.tb_in_use())
+                std::cout << " tbhits " << search_tbhits();
+            std::cout << " time "       << now
                       << " hashfull "   << TT.hashfull() << "\n"
                       << "info string still searching"
                       << " -- last completed depth " << (current_depth_ - 1)
@@ -936,17 +2128,41 @@ Score Search::negamax(Board& board, Score alpha, Score beta,
         }
     }
 
-    // Draw detection: repetition or 50-move rule.
-    // Skip at ply=0 so the root always returns a real move.
-    if (ply > 0 && (board.is_repetition() || board.half_move_clock >= 100))
-        return SCORE_DRAW;
+    // Draw detection: the 50-move rule and repetition. Skipped at ply 0 so
+    // the root always returns a real move.
+    //
+    // 50-move rule: with the half-move clock at 100 -- fifty moves by each
+    // side without a capture or a pawn move -- the game is drawn, unless
+    // the move that reached 100 gave mate: a checkmate ends the game on the
+    // spot, before any draw can be claimed. Only a side in check can be
+    // mated, so in_check() comes first and the move test runs only at the
+    // few nodes where it is true; the mated score is the one the move loop
+    // below returns for a checkmate. Checked before repetition, so the
+    // repetition scan never runs at the limit.
+    //
+    // Repetition: a position already reached in this line (see
+    // is_repetition()) scores as a draw.
+    if (ply > 0) {
+        if (board.half_move_clock >= 100) {
+            if (board.in_check() && !has_legal_move(board))
+                return -SCORE_MATE + ply;
+            PROFILE_COUNT(DRAWS);
+            return SCORE_DRAW;
+        }
+        if (board.is_repetition()) {
+            PROFILE_COUNT(DRAWS);
+            return SCORE_DRAW;
+        }
+    }
 
     // Hard depth limit to prevent stack overflow
     if (ply >= MAX_PLY - 1)
-        return evaluate(board);
+        return eval_in_use(evaluate(board, eval_ctx_));
 
-    // Compute in_check once -- used for check extension, NMP guard, LMR guard,
-    // and checkmate detection. Avoids calling board.in_check() multiple times.
+    // Compute in_check once -- used for the check extension, the static
+    // evaluation (none in check), the guards of IIR and of the prunings, the
+    // improving flag, the move picker, the correction history's training and
+    // checkmate detection. Avoids calling board.in_check() multiple times.
     bool in_check = board.in_check();
 
     // -------------------------------------------------------------------------
@@ -954,13 +2170,16 @@ Score Search::negamax(Board& board, Score alpha, Score beta,
     // -------------------------------------------------------------------------
     // When the side to move is in check, extend the search by one ply.
     // Being in check is a forcing situation -- the side to move has very few
-    // legal responses (often just 1-3). Dropping into quiescence while in
-    // check would miss critical evasions. The extension ensures that check
-    // sequences are resolved at full depth before evaluation.
-    // Applied BEFORE the depth==0 quiescence entry so that a node arriving
-    // at depth 0 while in check gets extended to depth 1 (full search) instead
-    // of entering qsearch where only captures are considered.
-    if (in_check) depth++;
+    // legal responses (often just 1-3) -- so following the line one ply
+    // further costs little, and check sequences are resolved at full depth
+    // before evaluation.
+    // Applied BEFORE the depth==0 quiescence entry, so a node arriving at
+    // depth 0 in check is searched at depth 1: negamax() never hands
+    // quiescence() a position in check.
+    if (in_check) {
+        depth++;
+        PROFILE_COUNT(IN_CHECK);
+    }
 
     // At depth 0, drop into quiescence to resolve captures before evaluating.
     // Must be == 0, not <= 0: with LMR a node can be called with a reduced
@@ -969,64 +2188,56 @@ Score Search::negamax(Board& board, Score alpha, Score beta,
     // masking the error. With == 0, a negative depth falls through to full
     // search and causes an immediate, detectable hang. All reduction call
     // sites use std::max(0, reduced_depth) to prevent negative depths.
-    if (depth == 0)
+    if (depth == 0) {
+        PROFILE_COUNT(TO_QUIESCENCE);
         return quiescence(board, alpha, beta, ply);
-
-    // -------------------------------------------------------------------------
-    // MOVE GENERATION
-    // -------------------------------------------------------------------------
-    // Generate the full move list once here and reuse it throughout this node:
-    // for TT move validation below, and for the main move loop further down.
-    // Generating twice (once for validation, once for the loop) was the 1.1
-    // behavior -- eliminated as part of the 1.2 pre-work cleanup.
-    MoveList moves;
-    generate_all_moves(board, moves);
+    }
 
     // -------------------------------------------------------------------------
     // TRANSPOSITION TABLE PROBE
     // -------------------------------------------------------------------------
-    Move    tt_move  = MOVE_NONE;
-    TTEntry tt_entry;
-    bool    tt_hit   = TT.probe(board.hash, tt_entry);
+    // Nothing has been generated yet, and a TT cutoff returns before anything
+    // is: this node's moves are generated stage by stage by the move picker
+    // (see MOVE SEARCH below), only when the search gets that far.
+    Move   tt_move = MOVE_NONE;
+    TTData tt_data;
+    bool   tt_hit  = TT.probe(board.hash, tt_data);
 
     if (tt_hit) {
         stats_.tt_hits++;
-        tt_move = tt_entry.best_move();
-
-        // Guard against hash collisions producing garbage moves.
-        // A collided entry can have a move that is completely invalid in this
-        // position (wrong piece, wrong color, out-of-range squares). Using it
-        // for ordering is harmless if it doesn't match any generated move, but
-        // verifying it is pseudo-legal avoids subtle issues downstream.
-        if (tt_move != MOVE_NONE) {
-            bool found = false;
-            for (int i = 0; i < moves.count; i++) {
-                if (moves.moves[i] == tt_move) { found = true; break; }
-            }
-            if (!found) tt_move = MOVE_NONE;
-        }
+        PROFILE_COUNT(TT_HITS);
+        tt_move = tt_data.move;
 
         // Use the stored score if it was searched at least as deep and
         // the bound type is compatible with our current search window.
         // At ply 0 (root) we never return early -- we always search all moves
         // so that root_best_move_ is set from the actual move loop, never from
         // a potentially stale or hash-collided TT entry. The TT move is still
-        // used for move ordering (tt_move is passed to sort_moves below).
-        if (tt_entry.depth >= depth && ply > 0
+        // used for move ordering (the move picker hands it out first).
+        if (tt_data.depth >= depth && ply > 0
             && excluded_[ply] == MOVE_NONE) {
-            Score     tt_score = score_from_tt(tt_entry.score, ply);
-            BoundType tt_bound = bound_of(tt_entry.gen_bound);
+            Score     tt_score = score_from_tt(tt_data.score, ply);
+            BoundType tt_bound = tt_data.bound;
 
             if (tt_bound == BOUND_EXACT
                 || (tt_bound == BOUND_LOWER && tt_score >= beta)
                 || (tt_bound == BOUND_UPPER && tt_score <= alpha))
             {
-#ifdef FACON_DEBUG
-                stats_.tt_cutoffs++;
-#endif
+                PROFILE_COUNT(TT_CUTOFFS);
                 return tt_score;
             }
         }
+
+        // Guard against hash collisions producing garbage moves.
+        // A collided entry can hold a move that is invalid in this position
+        // (wrong piece, wrong color, a blocked path). The move picker hands
+        // the TT move out first and the move loop makes it on the board, so
+        // it must be one this position's generator produces:
+        // is_pseudo_legal() (movegen.h) checks exactly that, without
+        // generating. Checked after the cutoff above, which does not use the
+        // move.
+        if (tt_move != MOVE_NONE && !is_pseudo_legal(board, tt_move))
+            tt_move = MOVE_NONE;
     }
 
     // -------------------------------------------------------------------------
@@ -1037,59 +2248,159 @@ Score Search::negamax(Board& board, Score alpha, Score beta,
     // distinction is detected dynamically without an explicit parameter --
     // the window width tells us which kind of node we are in.
     //
+    // With principal variation search (MOVE SEARCH below), the open window
+    // reaches only the first move of a PV node and the moves whose
+    // zero-window search beat alpha: the PV nodes are the principal
+    // variation and the lines that challenge it. Every other node is non-PV,
+    // and cut_node says what the search expects of it (search.h).
+    //
     // PV nodes are where ordering quality matters most (we may take any move
     // up to the best, not just one that beats alpha). Non-PV nodes can be
     // pruned more aggressively because we only care about a yes/no fail-high.
     bool is_pv = (beta - alpha > 1);
+    PROFILE_COUNT_IF(is_pv, PV_NODES);
+    PROFILE_COUNT_IF(!is_pv, NONPV_NODES);
+
+    // The window's alpha as the node received it: the tablebases below may
+    // raise alpha, but the node's result is exact only above this one
+    // (STORE IN TRANSPOSITION TABLE, at the end).
+    const Score orig_alpha = alpha;
+
+    // -------------------------------------------------------------------------
+    // TABLEBASES
+    // -------------------------------------------------------------------------
+    // With few pieces left, the Syzygy tables (syzygy.h) know how the
+    // position ends with best play: won, drawn or lost for the side to move.
+    // The pool's settings for this search (search.h) say how many pieces
+    // at most -- tb_cardinality_, 0 for no probes -- and at what depth a
+    // position with exactly that many is probed: tb_probe_depth_ or deeper
+    // (SyzygyProbeDepth); with fewer, at any depth. Never at the root -- an
+    // answer there would end the search without a move; the tables rank
+    // its moves instead (TABLEBASES AT THE ROOT, go()) --, nor at a
+    // singular verification, whose result leaves a move out. Only with the
+    // half-move clock at 0, where the tables' answer is exact: just after a
+    // capture or a pawn move -- and a capture is what brings the search
+    // into each new material --; and without castling rights, which the
+    // tables know nothing of.
+    //
+    // A win scores SCORE_TB_WIN less the distance from the root in plies,
+    // a loss the opposite (types.h), so the search prefers the nearest win
+    // and the farthest loss; the tables say nothing of the distance to the
+    // mate, so a win is worth at least its score -- a lower bound -- and a
+    // loss at most -- an upper one. A draw is exact, and so are a win and a
+    // loss the 50-move rule draws (CURSED_WIN, BLESSED_LOSS): 0.
+    //
+    // An answer that settles the node -- a draw, a win at or above beta, a
+    // loss at or below alpha -- is stored in the TT, at this node's depth,
+    // and returned. Otherwise the node is searched, and at a PV node the
+    // answer bounds what it reports: a win raises alpha to its score and
+    // the result to at least that (tb_floor), and a loss caps every move's
+    // score at its own (tb_ceiling). A quiet move the tables cannot follow
+    // -- its child's clock is not 0 -- could score past what they proved.
+    Score tb_floor   = -SCORE_INFINITE;
+    Score tb_ceiling =  SCORE_INFINITE;
+    if (   pool_.tb_cardinality_ > 0 && ply > 0
+        && excluded_[ply] == MOVE_NONE
+        && board.half_move_clock == 0 && board.castling_rights == 0)
+    {
+        const int pieces = popcount(board.by_color[WHITE] | board.by_color[BLACK]);
+        if (   pieces < pool_.tb_cardinality_
+            || (pieces == pool_.tb_cardinality_ && depth >= pool_.tb_probe_depth_))
+        {
+            const Syzygy::Wdl wdl = Syzygy::probe_wdl(board);
+            if (wdl != Syzygy::Wdl::FAILED) {
+                stats_.tbhits++;
+
+                const Score tb_score = wdl == Syzygy::Wdl::WIN  ?  SCORE_TB_WIN - ply
+                                     : wdl == Syzygy::Wdl::LOSS ? -SCORE_TB_WIN + ply
+                                     :                             SCORE_DRAW;
+                const BoundType tb_bound = wdl == Syzygy::Wdl::WIN  ? BOUND_LOWER
+                                         : wdl == Syzygy::Wdl::LOSS ? BOUND_UPPER
+                                         :                            BOUND_EXACT;
+
+                // Stored with no move -- the TT keeps the one it has for
+                // this position -- and no evaluation, which was never made.
+                if (   tb_bound == BOUND_EXACT
+                    || (tb_bound == BOUND_LOWER && tb_score >= beta)
+                    || (tb_bound == BOUND_UPPER && tb_score <= alpha))
+                {
+                    tt_store(board.hash, MOVE_NONE, tb_score, Score(EVAL_NONE),
+                             depth, tb_bound, ply);
+                    return tb_score;
+                }
+
+                if (is_pv && tb_bound == BOUND_LOWER) {
+                    tb_floor = tb_score;
+                    alpha    = std::max(alpha, tb_score);
+                } else if (is_pv) {
+                    tb_ceiling = tb_score;
+                }
+            }
+        }
+    }
 
     // -------------------------------------------------------------------------
     // INTERNAL ITERATIVE REDUCTIONS (IIR)
     // -------------------------------------------------------------------------
-    // When we reach a PV node at a reasonable depth without a TT move, the
-    // first move of the move ordering is essentially a guess (no TT hint).
-    // Searching it at full depth wastes nodes -- the resulting score and
-    // PV are likely poor anyway. Reduce the depth by 1 so the subsequent
-    // search produces a better TT move that future iterations can exploit.
+    // When we reach a PV node or an expected cut node at a reasonable depth
+    // without a TT entry, the first move of the move ordering is essentially
+    // a guess (no TT hint) -- and at those nodes the first move is the one
+    // that counts: a PV node gives it the open window, a cut node expects it
+    // to fail high. Searching it at full depth wastes nodes -- the resulting
+    // score and PV are likely poor anyway. Reduce the depth by 1 so the
+    // subsequent search produces a better TT move that future iterations can
+    // exploit.
     //
-    // Restricted to PV nodes: in non-PV nodes, ordering quality matters less
-    // (we expect cutoffs from any of the early moves), and reducing depth
-    // there can hurt aggressive pruning.
+    // Not at expected all nodes (non-PV, cut_node false): every move is
+    // searched there anyway, so the order matters less. The cut nodes carry
+    // most of the reductions: with principal variation search few nodes are
+    // PV nodes, and the zero-window searches start at expected cut nodes.
     //
     // Guards: not in check (in_check forces full search anyway), depth >= 4
-    // (below that the savings are minimal), no TT move (with one, ordering
-    // is fine), PV node only.
-    if (is_pv && !in_check && depth >= IIR_MIN_DEPTH && !tt_hit) {
+    // (below that the savings are minimal), no TT entry (with one, ordering
+    // is fine), a PV node or an expected cut node.
+    if ((is_pv || cut_node) && !in_check && depth >= IIR_MIN_DEPTH && !tt_hit) {
         depth--;
+        PROFILE_COUNT(IIR);
     }
 
     // -------------------------------------------------------------------------
     // STATIC EVALUATION (always, with the TT as cache and refiner)
     // -------------------------------------------------------------------------
     // Every non-check node has a static evaluation now -- not just the
-    // shallow ones where pruning fires. Three sources, in order:
+    // shallow ones where pruning fires. Built in three steps:
     //
-    //   1. The TT entry's eval field, when this position was stored before:
-    //      a plain cache, one evaluate() saved on every such hit.
-    //   2. evaluate(board) otherwise.
+    //   1. The raw evaluation: the TT entry's eval field, when this
+    //      position was stored before (a plain cache, one evaluate() saved
+    //      on every such hit), or evaluate(board, eval_ctx_) otherwise.
+    //   2. The evaluation in use: the raw value plus its correction
+    //      (correction(), all seven tables; see search.h), which
+    //      eval_in_use() clamps below the decisive scores. Kept as
+    //      corrected_eval: the correction tables learn against it.
     //   3. Refinement: a usable TT *score* bound tightens the eval -- a
     //      LOWER bound above it raises it, an UPPER bound below it lowers
     //      it. The search knew better than the bare eval; use that.
     //
-    // The result feeds RFP / razoring / futility as before, goes to
-    // eval_stack_[ply] for the improving flag, and is stored back with
-    // this node's TT entry so future visits skip the evaluate() call. In
-    // check there is no meaningful static eval: EVAL_NONE is recorded.
-    Score static_eval = 0;
-    bool  can_prune   = !in_check && ply > 0;
+    // The result feeds RFP, razoring, the null move (its gate and its
+    // reduction), ProbCut's gate and futility, and goes to
+    // eval_stack_[ply] for the improving flag. The raw evaluation of step 1
+    // is stored back with this node's TT entry, so future visits skip the
+    // evaluate() call. In check there is no meaningful static eval:
+    // EVAL_NONE is recorded.
+    Score static_eval    = 0;
+    Score raw_eval       = Score(EVAL_NONE);
+    Score corrected_eval = 0;
+    bool  can_prune      = !in_check && ply > 0;
     if (!in_check) {
-        if (tt_hit && tt_entry.eval != EVAL_NONE)
-            static_eval = Score(tt_entry.eval);
-        else
-            static_eval = evaluate(board);
+        raw_eval       = (tt_hit && tt_data.eval != EVAL_NONE)
+                       ? tt_data.eval
+                       : evaluate(board, eval_ctx_);
+        corrected_eval = eval_in_use(raw_eval + correction(board, ply, true));
+        static_eval    = corrected_eval;
 
         if (tt_hit) {
-            BoundType tb = bound_of(tt_entry.gen_bound);
-            Score     ts = score_from_tt(tt_entry.score, ply);
+            BoundType tb = tt_data.bound;
+            Score     ts = score_from_tt(tt_data.score, ply);
             if (   (tb == BOUND_LOWER && ts > static_eval)
                 || (tb == BOUND_UPPER && ts < static_eval))
                 static_eval = ts;
@@ -1099,17 +2410,15 @@ Score Search::negamax(Board& board, Score alpha, Score beta,
         eval_stack_[ply] = Score(EVAL_NONE);
     }
 
-    // What this node's TT entry will carry as its eval (the raw evaluation
-    // channel, never the refined-or-searched score -- score already has its
-    // own field).
-    const Score stored_eval = in_check ? Score(EVAL_NONE)
-                                       : (tt_hit && tt_entry.eval != EVAL_NONE)
-                                           ? Score(tt_entry.eval)
-                                           : static_eval;
+    // What this node's TT entry will carry as its eval: the raw evaluation
+    // (EVAL_NONE in check) -- never the evaluation in use, which is derived
+    // from it on every visit with the correction of the moment, nor the
+    // refined-or-searched score, which has its own field.
+    const Score stored_eval = raw_eval;
 
     // Improving: our position has been getting better since our previous
     // move (two plies up). Conservative default when either node was in
-    // check. Modulates RFP, move-level futility and LMP below.
+    // check. Modulates RFP, move-level futility, LMP and LMR below.
     bool improving = !in_check
                   && ply >= 2
                   && eval_stack_[ply - 2] != Score(EVAL_NONE)
@@ -1123,12 +2432,17 @@ Score Search::negamax(Board& board, Score alpha, Score beta,
     // immediately. This is like a cheaper version of NMP that does not require
     // a null move search -- just a static eval comparison.
     //
-    // Guards: not in check, not at root, shallow depth (1-3).
+    // Guards: not in check, not at root, not at a PV node, shallow depth
+    // (1-3). A PV node's score is the principal variation's own, which a
+    // static evaluation does not stand in for; with principal variation
+    // search PV nodes are few, so leaving them out costs little.
     // Margin: 100cp per depth level (d1=100, d2=200, d3=300).
-    if (can_prune && depth <= RFP_MAX_DEPTH
+    if (can_prune && !is_pv && depth <= RFP_MAX_DEPTH
         && static_eval - (RFP_MARGIN * depth
                           - (improving ? RFP_IMPROVING_BONUS : 0)) >= beta)
     {
+        PROFILE_COUNT(RFP_CUTS);
+        LOG_PRUNING(REVERSE_FUTILITY);
         return static_eval;
     }
 
@@ -1158,9 +2472,14 @@ Score Search::negamax(Board& board, Score alpha, Score beta,
             // is unlikely to recover -- return the qsearch score.
             // The verification window is [alpha - margin, alpha - margin + 1]:
             // a zero window centered on the threshold.
+            PROFILE_COUNT(RAZOR_TRIES);
             Score q = quiescence(board,
                                  alpha - margin, alpha - margin + 1, ply);
-            if (q + margin <= alpha) return q;
+            if (q + margin <= alpha) {
+                PROFILE_COUNT(RAZOR_CUTS);
+                LOG_PRUNING(RAZORING);
+                return q;
+            }
         }
     }
 
@@ -1189,25 +2508,46 @@ Score Search::negamax(Board& board, Score alpha, Score beta,
     //      zugzwang is common -- passing the move can be genuinely terrible.
     //      We check that the side to move has at least one piece beyond pawns
     //      and king before allowing NMP.
+    //   6. A PV node: as for reverse futility above, its score is the
+    //      principal variation's own, which a reduced search after a pass
+    //      does not stand in for.
+    //   7. The static evaluation is below beta: a pass that still fails
+    //      high is then rare, and every try pays for a reduced search. The
+    //      evaluation is the refined one (above), so a TT bound that puts
+    //      the node below beta stops the try too.
     if (   do_null
         && !in_check
+        && !is_pv
         && ply > 0
         && depth >= NMP_MIN_DEPTH
+        && static_eval >= beta
         && (board.by_color[board.side_to_move]
             & ~board.pieces[PAWN]
             & ~board.pieces[KING]))
     {
-#ifdef FACON_DEBUG
-        stats_.nmp_attempted++;
-#endif
+        // static_eval is this node's: not in check, so it was computed.
+        // The reduction beyond the move itself grows with the depth and
+        // with the evaluation's margin over beta (search.h); guard 7 keeps
+        // the margin's term at 0 or above.
+        const int null_reduction =
+            NMP_REDUCTION + depth / NMP_DEPTH_DIVISOR
+            + std::min(NMP_EVAL_REDUCTION_MAX,
+                       (static_eval - beta) / NMP_EVAL_DIVISOR);
+        // The null search's depth: the -1 accounts for the move itself (like
+        // any other recursive call) and -null_reduction is what makes NMP
+        // efficient; a shallow node's null search goes to quiescence.
+        const int null_depth = std::max(0, depth - 1 - null_reduction);
+        PROFILE_COUNT(NMP_TRIES);
+        PROFILE_ADD(NMP_PLIES, depth - 1 - null_depth);
         board.make_null_move();
+        // The child's TT bucket, asked for now so that the child finds it
+        // in cache when it probes (prefetch(), tt.h).
+        TT.prefetch(board.hash);
         // do_null=false prevents the child node from making another null move.
-        // The reduced depth is (depth - 1 - NMP_REDUCTION): the -1 accounts
-        // for the move itself (like any other recursive call), and
-        // -NMP_REDUCTION is the additional reduction that makes NMP efficient.
-        Score null_score = -negamax(board, -beta, -beta + 1,
-                                    std::max(0, depth - 1 - NMP_REDUCTION),
-                                    ply + 1, false, MOVE_NONE);
+        // The child is expected to be of the type opposite to this node's
+        // (!cut_node), as for any zero-window search of a move.
+        Score null_score = -negamax(board, -beta, -beta + 1, null_depth,
+                                    ply + 1, false, MOVE_NONE, !cut_node);
         board.unmake_null_move();
 
         if (abort_search_) return 0;
@@ -1217,9 +2557,8 @@ Score Search::negamax(Board& board, Score alpha, Score beta,
         // bound on the true score of this position (it was searched with a
         // reduced depth and a free move for the opponent).
         if (null_score >= beta) {
-#ifdef FACON_DEBUG
-            stats_.nmp_cutoffs++;
-#endif
+            PROFILE_COUNT(NMP_CUTS);
+            LOG_PRUNING(NULL_MOVE);
             return beta;
         }
     }
@@ -1233,67 +2572,69 @@ Score Search::negamax(Board& board, Score alpha, Score beta,
     // return the bound. Unblocked by the static-eval channel: the eval
     // gate costs nothing and keeps the attempt to nodes plausibly failing
     // high; the TT veto skips it when a deep-enough entry already answered
-    // that we sit below the target. Candidates are SEE-safe captures only,
-    // ordered by the same MVV-LVA machinery quiescence uses; the first one
+    // that we sit below the target. Candidates are the captures and queen
+    // promotions that do not lose material, from the same CapturePicker
+    // quiescence uses (movepick.h), best first by MVV-LVA; the first one
     // whose reduced search reaches pcbeta returns immediately. The cutoff
-    // is stored at depth - 3 (worth more than the reduced search, less
-    // than the full one) under the exclusion guard, like every store in
-    // this function; the excluded move itself is invisible here too.
+    // is stored one ply deeper than the reduced search went (pc_depth + 1:
+    // worth more than the reduced search, less than the full one) under
+    // the exclusion guard, like every store in this function; the excluded
+    // move itself is invisible here too. The TT veto asks for that same
+    // depth.
     if (   can_prune
         && !is_pv
         && depth >= PC_MIN_DEPTH
-        && !is_mate_score(beta))
+        && !is_decisive_score(beta))
     {
-        Score pcbeta = beta + PC_MARGIN;
+        const Score pcbeta   = beta + PC_MARGIN;
+        // The depth of the reduced searches, 1 at least (search.h).
+        const int   pc_depth = depth - PC_REDUCTION;
         if (   static_eval + PC_EVAL_GATE >= beta
             && !(tt_hit
-                 && tt_entry.depth >= depth - 3
-                 && score_from_tt(tt_entry.score, ply) < pcbeta))
+                 && tt_data.depth >= pc_depth + 1
+                 && score_from_tt(tt_data.score, ply) < pcbeta))
         {
-            int pc_depth = depth - 4;
+            PROFILE_COUNT(PROBCUT_TRIES);
 
-            MoveList pc_caps;
-            generate_captures(board, pc_caps);
-            sort_moves(board, pc_caps, 0, MOVE_NONE, MOVE_NONE, nullptr, ply);
-
-            for (int pi = 0; pi < pc_caps.count; pi++) {
-                Move pm = pc_caps.moves[pi];
+            // The picker already leaves out the captures that lose material
+            // (static exchange evaluation); only the excluded move of a
+            // singular verification is skipped here.
+            CapturePicker pc_picker(board);
+            Move pm;
+            while ((pm = pc_picker.next()) != MOVE_NONE) {
                 if (pm == excluded_[ply])
-                    continue;
-                if (see(board, pm) < 0)
                     continue;
 
                 board.make_move(pm);
+                // The child's TT bucket, asked for at once (prefetch(), tt.h).
+                TT.prefetch(board.hash);
                 if (board.is_attacked(board.king_square(~board.side_to_move),
                                       board.side_to_move)) {
                     board.unmake_move(pm);
                     continue;
                 }
+                // A zero-window search of a move: the child is expected to be
+                // of the type opposite to this node's (!cut_node).
                 Score s = -negamax(board, -pcbeta, -pcbeta + 1, pc_depth,
-                                   ply + 1, true, pm);
+                                   ply + 1, true, pm, !cut_node);
                 board.unmake_move(pm);
 
+                // An aborted search's score means nothing: leave before it
+                // is compared, stored or returned.
+                if (abort_search_) return 0;
+
                 if (s >= pcbeta) {
+                    PROFILE_COUNT(PROBCUT_CUTS);
+                    LOG_PRUNING(PROBCUT);
                     if (excluded_[ply] == MOVE_NONE)
-                        TT.store(board.hash, pm, s, stored_eval,
-                                 depth - 3, BOUND_LOWER, ply);
+                        tt_store(board.hash, pm, s, stored_eval,
+                                 pc_depth + 1, BOUND_LOWER, ply);
                     return s;
                 }
             }
         }
     }
 
-    // -------------------------------------------------------------------------
-    // MOVE SEARCH
-    // -------------------------------------------------------------------------
-    // Look up the countermove for the opponent's previous move (prev_move),
-    // i.e. the move that previously refuted the same prev_move at this slot
-    // of the countermoves_ table. This lookup is done once per node and
-    // passed to sort_moves so move_score() does not need to recompute it.
-    //
-    // When prev_move is MOVE_NONE (root, or after a null move) there is no
-    // refutation to look up; countermove stays MOVE_NONE and the ordering
-    // tier is silently skipped in move_score().
     // -------------------------------------------------------------------------
     // SINGULAR EXTENSIONS
     // -------------------------------------------------------------------------
@@ -1309,9 +2650,15 @@ Score Search::negamax(Board& board, Score alpha, Score beta,
     // under excluded_[ply]: the TT cutoff is skipped (it would answer with
     // the very entry being questioned), nothing is stored (a world without
     // the best move must not pollute the real entry), and the move loop
-    // hides the excluded move before counting legals -- so an only-move
-    // fails the verification by mate/stalemate score and is correctly
-    // singular. It otherwise runs under the node's normal machinery,
+    // hides the excluded move before counting legals -- so a node whose
+    // only legal move is the excluded one finds none and scores as a node
+    // without legal moves (CHECKMATE AND STALEMATE below). In check that is
+    // a mate score, which fails the verification low: the only move is
+    // singular. Out of check it is a stalemate, 0, which fails low only
+    // when the verification's bound (sbeta below) is above 0; at 0 or below
+    // it fails high and the only move is judged not singular -- a known
+    // flaw, left as it is until a fix is measured on its own. The
+    // verification otherwise runs under the node's normal machinery,
     // including the TT-cached eval, which is a property of the position
     // and remains valid here. Placed after all early-return pruning so a
     // node that RFP/razoring/NMP resolves never pays for a verification.
@@ -1321,30 +2668,44 @@ Score Search::negamax(Board& board, Score alpha, Score beta,
         && excluded_[ply] == MOVE_NONE
         && tt_hit
         && tt_move != MOVE_NONE
-        && tt_entry.depth >= depth - 3
-        && bound_of(tt_entry.gen_bound) != BOUND_UPPER)
+        && tt_data.depth >= depth - 3
+        && tt_data.bound != BOUND_UPPER)
     {
-        Score se_tt_score = score_from_tt(tt_entry.score, ply);
-        if (!is_mate_score(se_tt_score)) {
+        Score se_tt_score = score_from_tt(tt_data.score, ply);
+        if (!is_decisive_score(se_tt_score)) {
             Score sbeta  = se_tt_score - SE_MARGIN * depth;
             int   sdepth = (depth - 1) / 2;
 
+            PROFILE_COUNT(SINGULAR_TRIES);
             excluded_[ply] = tt_move;
+            // The same node searched again: the same expected type.
             Score s = negamax(board, sbeta - 1, sbeta, sdepth,
-                              ply, do_null, prev_move);
+                              ply, do_null, prev_move, cut_node);
             excluded_[ply] = MOVE_NONE;
 
-            if (s < sbeta)
+            if (s < sbeta) {
                 singular_ext = 1;
+                PROFILE_COUNT(SINGULAR_EXTENSIONS);
+            }
         }
     }
 
+    // -------------------------------------------------------------------------
+    // MOVE SEARCH
+    // -------------------------------------------------------------------------
+    // Look up the countermove for the opponent's previous move (prev_move),
+    // i.e. the move that previously refuted the same prev_move at this slot
+    // of the countermoves_ table, once per node, for the move picker.
+    //
+    // When prev_move is MOVE_NONE (root, or after a null move) there is no
+    // refutation to look up; countermove stays MOVE_NONE and the picker's
+    // countermove stage hands out nothing.
     Move countermove = MOVE_NONE;
     // Continuation-history row for this node: conthist_[prev_piece][prev_to],
     // computed once here (same pattern as the countermove lookup) and passed
-    // down so move_score() indexes it directly. Null at the root and after a
-    // null move -- no previous move to condition on. The same row is reused
-    // by the cutoff update below.
+    // to the move picker, which scores the quiet moves with it. Null at the
+    // root and after a null move -- no previous move to condition on. The
+    // same row is reused by the cutoff update below.
     int (*ch_row)[64] = nullptr;
     if (prev_move != MOVE_NONE) {
         Piece  prev_piece = board.piece_at(to_sq(prev_move));
@@ -1353,12 +2714,21 @@ Score Search::negamax(Board& board, Score alpha, Score beta,
         ch_row            = conthist_[prev_piece][prev_to];
     }
 
-    sort_moves(board, moves, 0, tt_move, countermove, ch_row, ply);
+    // The move picker (movepick.h) hands out this node's moves one at a
+    // time, best first: the TT move, the good captures, the two killers,
+    // the countermove, the quiet moves by history, the bad captures, the
+    // underpromotions. Each stage is generated only when the loop reaches
+    // it, so a node that cuts off early never generates the rest. The
+    // killers and the countermove come from tables shared across positions;
+    // the picker checks that they are pseudo-legal quiet moves here. In
+    // check, the generated stages hold only the evasions (movepick.h).
+    MovePicker picker(board, in_check, tt_move, killers_[ply][0],
+                      killers_[ply][1], countermove,
+                      history_[board.side_to_move], ch_row);
 
     int   legal_count = 0;
     Move  best_move   = MOVE_NONE;
     Score best_score  = -SCORE_INFINITE;
-    Score orig_alpha  = alpha;
 
     // Quiet moves searched at this node without producing a cutoff, recorded
     // so the history malus can be applied if a later quiet does cut. Pruned
@@ -1367,14 +2737,20 @@ Score Search::negamax(Board& board, Score alpha, Score beta,
     Move quiets_tried[QUIETS_TRIED_CAP];
     int  quiets_tried_n = 0;
 
-    for (int i = 0; i < moves.count; i++) {
-        Move m = moves.moves[i];
-
+    Move m;
+    while ((m = picker.next()) != MOVE_NONE) {
         // Singular verification: the excluded move is invisible to this
         // loop -- skipped before legality and before legal_count, so an
-        // only-move node sees zero legal moves, returns a mate/stalemate
-        // score, and fails the verification low (only-move == singular).
+        // only-move node sees zero legal moves and returns a mate or a
+        // stalemate score (see the singular extension above: out of check
+        // the stalemate's 0 can fail the verification high).
         if (m == excluded_[ply])
+            continue;
+
+        // A root the tablebases ranked (TABLEBASES AT THE ROOT, go()): only
+        // the moves of the best rank are searched there, by every thread,
+        // and the others are skipped the same way, uncounted.
+        if (ply == 0 && !pool_.root_move_allowed(m))
             continue;
 
         // LMR eligibility: checked BEFORE make_move so piece_at(to_sq(m))
@@ -1383,6 +2759,19 @@ Score Search::negamax(Board& board, Score alpha, Score beta,
         bool is_capture = (board.piece_at(to_sq(m)) != NO_PIECE)
                        || (move_type(m) == EN_PASSANT);
         bool is_killer  = (m == killers_[ply][0]) || (m == killers_[ply][1]);
+
+        // The move's history, read here too, while the moving piece is still
+        // on its from-square: butterfly plus this node's continuation entry,
+        // the sum the move picker orders the quiet moves by. Late move
+        // reductions adjust by it; captures and promotions, which they do
+        // not reduce, keep 0.
+        const bool is_quiet = !is_capture && move_type(m) != PROMOTION;
+        int quiet_history = 0;
+        if (is_quiet) {
+            quiet_history = history_[board.side_to_move][from_sq(m)][to_sq(m)];
+            if (ch_row != nullptr)
+                quiet_history += ch_row[board.piece_at(from_sq(m))][to_sq(m)];
+        }
 
         // -------------------------------------------------------------------
         // LATE MOVE PRUNING (LMP)
@@ -1403,6 +2792,23 @@ Score Search::negamax(Board& board, Score alpha, Score beta,
         //     enough quiets to make further searching unproductive.
         //   - legal_count >= 1: at least one move searched, so we cannot
         //     prematurely conclude checkmate by pruning all moves.
+        //   - at depth LMP_SPARE_CHECKS_MAX_DEPTH or less (search.h), the
+        //     move gives no check. Tested last, as the costliest: the picker
+        //     computes the check information when it is first asked.
+        //
+        // Once a quiet move is pruned here, every later quiet move would be
+        // too -- every later one that gives no check, where checks are
+        // spared. The guards depend only on the node, except legal_count,
+        // which only grows, is_killer -- and no later quiet move is a
+        // killer: the picker hands out the killers before the countermove
+        // and the other quiet moves -- and whether the move gives check.
+        // So the picker is told to stop producing the quiet moves that
+        // would be pruned (skip_quiets()), every one or every one but the
+        // checks, instead of handing them out only for them to be pruned.
+        // The bad captures and the underpromotions still follow. The move
+        // pruned here is the first: the pruning log (FACON_DEBUG builds)
+        // records it, made and unmade for that alone.
+        const bool spare_checks = depth <= LMP_SPARE_CHECKS_MAX_DEPTH;
         if (   !is_pv
             && !in_check
             && depth >= 1 && depth <= LMP_MAX_DEPTH
@@ -1411,15 +2817,28 @@ Score Search::negamax(Board& board, Score alpha, Score beta,
             && legal_count >= 1
             && !is_capture
             && move_type(m) != PROMOTION
-            && !is_killer)
+            && !is_killer
+            && !(spare_checks && picker.gives_check(m)))
         {
+            // Once per node at most: no quiet move this test could prune is
+            // handed out after skip_quiets().
+            PROFILE_COUNT(LMP_NODES);
+            LOG_SKIPPED_MOVE(LATE_MOVE_PRUNING, false);
+            picker.skip_quiets(spare_checks);
             continue;  // skip move entirely; do not even make_move
         }
 
         board.make_move(m);
 
+        // The child's TT bucket, asked for as soon as its key is known: the
+        // legality test, the pruning below and the child's own first checks
+        // run while it comes from memory, and the child's probe finds it in
+        // cache (prefetch(), tt.h). A move pruned or illegal after all
+        // wastes one prefetch.
+        TT.prefetch(board.hash);
+
         // Legality check via make/unmake: instead of copying the entire Board
-        // (~16 KB, dominated by its 1024-entry history array) in is_legal(),
+        // (~33 KB, dominated by its 1024-entry history array) in is_legal(),
         // we make the move on the real board and check if our king is left in
         // check. If illegal, unmake and skip.
         // After make_move, side_to_move has flipped -- our king (the side that
@@ -1430,24 +2849,50 @@ Score Search::negamax(Board& board, Score alpha, Score beta,
             continue;
         }
 
-        legal_count++;
-
-        // Move-level futility pruning: at shallow depths, if the static eval
-        // plus a margin is still below alpha, quiet moves are unlikely to raise
-        // alpha. Skip them to save search time. Only applied to non-captures,
-        // non-promotions, when not in check, and after at least one legal move
-        // has been searched (to detect checkmate/stalemate correctly).
+        // Move-level futility pruning: up to depth FUTILITY_MAX_DEPTH, if the
+        // static eval plus a margin -- FUTILITY_MARGIN_BASE plus
+        // FUTILITY_MARGIN per ply, and FUT_IMPROVING_BONUS more when
+        // improving (search.h) -- is still at or below alpha, quiet moves are
+        // unlikely to raise alpha. Skip them to save search time. Only
+        // applied to non-captures, non-promotions, when not in check, after
+        // at least one legal move has been searched (to detect
+        // checkmate/stalemate correctly), and never to a move that gives
+        // check: a check can mate, or force a reply, and the static eval sees
+        // neither. The move is already made, so board.in_check() -- the
+        // opponent in check -- tells; it is tested last, as the costliest
+        // test.
+        //
+        // legal_count counts the legal moves searched, so it is raised only
+        // after this test: a move pruned here is not counted, like a move
+        // LMP prunes.
+        //
+        // Once it prunes a quiet move it would prune every later one that
+        // gives no check: the guards depend only on the node, legal_count and
+        // alpha, and those two only grow. So the picker keeps only the quiet
+        // moves that give check (skip_quiets(true)), sparing the make/unmake
+        // of the others -- which changes no decision, since they would not
+        // have been counted. The move pruned here is the first: the pruning
+        // log (FACON_DEBUG builds) records it, made, before it is unmade.
         if (   can_prune
             && depth <= FUTILITY_MAX_DEPTH
-            && legal_count > 1
+            && legal_count >= 1
             && !is_capture
             && move_type(m) != PROMOTION
-            && static_eval + FUTILITY_MARGIN * depth
-                           + (improving ? FUT_IMPROVING_BONUS : 0) <= alpha)
+            && static_eval + FUTILITY_MARGIN_BASE + FUTILITY_MARGIN * depth
+                           + (improving ? FUT_IMPROVING_BONUS : 0) <= alpha
+            && !board.in_check())
         {
+            LOG_SKIPPED_MOVE(FUTILITY, true);
             board.unmake_move(m);
+            // Once per node at most, as LMP above: only quiet checks follow.
+            PROFILE_COUNT(FUTILITY_NODES);
+            PROFILE_COUNT_IF(is_pv, FUTILITY_NODES_PV);
+            picker.skip_quiets(true);
             continue;
         }
+
+        legal_count++;
+        PROFILE_COUNT(MOVES_SEARCHED);
 
         // currmove: at the root, emit which move is being explored and its
         // position in the ordered list. Standard UCI fields -- GUIs display
@@ -1457,8 +2902,9 @@ Score Search::negamax(Board& board, Score alpha, Score beta,
         // shallow depths reduces stdout pressure on the GUI's pipe reader
         // without losing useful information -- by 2s into the search the
         // depth is typically deep enough that each move takes long enough
-        // to be worth reporting).
-        if (ply == 0 && current_depth_ > 1) {
+        // to be worth reporting). The main thread's alone: the helpers print
+        // nothing.
+        if (ply == 0 && index_ == 0 && current_depth_ > 1) {
             int64_t now = TM.elapsed_ms();
             if (now >= 2000) {
                 std::cout << "info depth "       << current_depth_
@@ -1472,49 +2918,158 @@ Score Search::negamax(Board& board, Score alpha, Score beta,
             }
         }
 
-        bool do_lmr     = (depth >= LMR_MIN_DEPTH)
-                       && (legal_count > LMR_MIN_MOVES)
-                       && !in_check
-                       && !is_capture
-                       && (move_type(m) != PROMOTION)
-                       && !is_killer;
+        // -------------------------------------------------------------------
+        // LATE MOVE REDUCTIONS (LMR)
+        // -------------------------------------------------------------------
+        // A quiet move searched late -- after LMR_MIN_MOVES legal moves,
+        // LMR_MIN_MOVES_PV at a PV node -- at depth LMR_MIN_DEPTH or more is
+        // searched first at a reduced depth (step 1 below), at a node in
+        // check too: its quiet evasions are reduced like any other quiet
+        // move, and such a node, with no static evaluation, counts as not
+        // improving. The reduction: the table's entry for this depth and move
+        // number, adjusted by what the node and the move say (search.h) --
+        // less at a PV node, more at an expected cut node and when the
+        // position is not improving, less for a killer or the countermove,
+        // less for a move that gives check (the move is made: board.in_check()
+        // tells), and less or more by the move's history. A move whose
+        // reduction comes to 0 or less is searched at full depth.
+        //
+        // The table's row is the depth up to MAX_PLY - 1, its last: the
+        // iterations stop at that depth, but the extensions (check,
+        // singular) can take a node past it -- at the last iterations, which
+        // a position the tablebases settle reaches in milliseconds.
+        int lmr_reduction = 0;
+        if (   is_quiet
+            && depth >= LMR_MIN_DEPTH
+            && legal_count > (is_pv ? LMR_MIN_MOVES_PV : LMR_MIN_MOVES))
+        {
+            lmr_reduction = LMR_table[std::min(depth, MAX_PLY - 1)][legal_count];
+            if (is_pv)
+                lmr_reduction -= LMR_PV_ADJ;
+            if (cut_node)
+                lmr_reduction += LMR_CUT_NODE_ADJ;
+            if (!improving)
+                lmr_reduction += LMR_NOT_IMPROVING_ADJ;
+            if (is_killer || m == countermove)
+                lmr_reduction -= LMR_KILLER_ADJ;
+            if (board.in_check())
+                lmr_reduction -= LMR_CHECK_ADJ;
+            lmr_reduction -= std::clamp(quiet_history / LMR_HISTORY_DIVISOR,
+                                        -LMR_HISTORY_MAX_ADJ,
+                                         LMR_HISTORY_MAX_ADJ);
+        }
+        const bool do_lmr = lmr_reduction > 0;
 
+        // -------------------------------------------------------------------
+        // PRINCIPAL VARIATION SEARCH
+        // -------------------------------------------------------------------
+        // A PV node searches its first move with the open window: the move
+        // is expected to be the best, and its score sets alpha. Every other
+        // move -- and every move of a non-PV node, whose window is zero
+        // anyway -- is searched with a zero window (alpha, alpha + 1), which
+        // only asks whether it beats alpha: a cheaper search, since a zero
+        // window cuts more and its nodes are non-PV nodes, which prune more.
+        //
+        // The steps, each one taken only if the one before beat alpha:
+        //   1. a late quiet move (do_lmr) is searched at a reduced depth,
+        //      any other move at full depth, both with the zero window;
+        //   2. a reduced move again at full depth, with the zero window --
+        //      or one ply deeper or shallower, or not at all, by how far its
+        //      reduced score beat the best one so far (see below);
+        //   3. at a PV node, the move again with the open window, for its
+        //      exact score: the zero window gave only a bound.
+        // A move stops at the first step it fails: it does not beat alpha.
+        // Step 3 also takes a move whose zero-window score reached beta: the
+        // zero-window search prunes more, and the open window confirms the
+        // cutoff before it ends a PV node.
+        //
+        // The children's node types (cut_node, search.h): the open window
+        // makes a PV node; a reduced search expects its move to fail low
+        // here, so the child to fail high, a cut node; any other zero-window
+        // search expects a cut node below a PV node or an expected all node,
+        // and an all node below a cut node (!cut_node).
+        //
+        // Singular extension: a TT move that proved singular (see the
+        // verification above) searches one ply deeper. m == tt_move can only
+        // hold for the first legal move -- the picker hands the TT move out
+        // first and every move once -- and do_lmr is impossible there
+        // (legal_count == 1). The guard also covers a TT move that turned
+        // out illegal on make: the first legal is then a different move and
+        // gets no extension.
+        //
+        // prev_move is m in every call -- the move just played; the child
+        // uses it to look up its countermove for ordering.
+        const int new_depth = depth - 1 + ((singular_ext && m == tt_move) ? 1 : 0);
         Score score;
-        if (do_lmr) {
-            // Reduction from precomputed table (initialized at startup).
-            // Floored at 1 and capped so reduced_depth >= 1 -- we never LMR
-            // directly into quiescence (depth == 0).
-            int reduction     = std::max(1, LMR_table[depth][legal_count]);
-            int reduced_depth = std::max(1, depth - 1 - reduction);
-
-#ifdef FACON_DEBUG
-            stats_.lmr_attempted++;
-#endif
-            // Zero-window search at reduced depth: only need to detect fail-low.
-            // prev_move is m -- the move we just played; the child uses it to
-            // look up its countermove for ordering.
-            score = -negamax(board, -alpha - 1, -alpha, reduced_depth,
-                             ply + 1, true, m);
-
-            // If the reduced search did not fail low, re-search at full depth.
-            if (score > alpha) {
-#ifdef FACON_DEBUG
-                stats_.lmr_re_searched++;
-#endif
-                score = -negamax(board, -beta, -alpha, depth - 1,
-                                 ply + 1, true, m);
-            }
+        if (is_pv && legal_count == 1) {
+            score = -negamax(board, -beta, -alpha, new_depth,
+                             ply + 1, true, m, false);
         } else {
-            // Singular extension: a TT move that proved singular (see the
-            // verification above) searches one ply deeper. m == tt_move can
-            // only hold for the first legal move -- the TT move is ordered
-            // first and each move appears once -- and do_lmr is impossible
-            // there (legal_count == 1). The guard also covers a TT move
-            // that turned out illegal on make: the first legal is then a
-            // different move and gets no extension.
-            int ext = (singular_ext && m == tt_move) ? 1 : 0;
-            score = -negamax(board, -beta, -alpha, depth - 1 + ext,
-                             ply + 1, true, m);
+            if (do_lmr) {
+                // The reduced depth, at least 1: a reduced search never drops
+                // into quiescence (depth == 0). It stays below new_depth
+                // (depth - 1 here: only the TT move is extended, and it is
+                // the first move, never reduced).
+                int reduced_depth = std::max(1, depth - 1 - lmr_reduction);
+
+                // The plies actually taken off: the floor above can make
+                // them fewer than the reduction.
+                PROFILE_COUNT(LMR_REDUCED);
+                PROFILE_ADD(LMR_PLIES, depth - 1 - reduced_depth);
+                score = -negamax(board, -alpha - 1, -alpha, reduced_depth,
+                                 ply + 1, true, m, true);
+
+                // A reduced move that failed low is judged no better than
+                // alpha: the decision goes to the pruning log (FACON_DEBUG
+                // builds), under a kind named for what adjusted its
+                // reduction.
+                LOG_REDUCTION(score <= alpha,
+                              reduction_kind(is_pv,
+                                             is_killer || m == countermove,
+                                             board.in_check(), quiet_history,
+                                             cut_node, improving));
+
+                if (score > alpha) {
+                    PROFILE_COUNT(LMR_RESEARCHES);
+                    PROFILE_COUNT_IF(is_pv, LMR_RESEARCHES_PV);
+                    // Step 2's depth: full, one ply more for a move whose
+                    // reduced score beat the best one so far by a wide
+                    // margin, one ply less for one that barely did
+                    // (search.h). best_score holds the first move's score
+                    // at least: no move is reduced before it.
+                    int research_depth = new_depth;
+                    if (score > best_score + LMR_DEEPER_MARGIN
+                                + LMR_DEEPER_MARGIN_PER_PLY * new_depth) {
+                        research_depth++;
+                        PROFILE_COUNT(LMR_DEEPER);
+                    } else if (score < best_score + LMR_SHALLOWER_MARGIN_PER_PLY
+                                                  * new_depth) {
+                        research_depth--;
+                        PROFILE_COUNT(LMR_SHALLOWER);
+                    }
+                    // One ply shallower can be no deeper than the reduced
+                    // search, whose score then stands.
+                    PROFILE_COUNT_IF(research_depth <= reduced_depth,
+                                     LMR_NOT_RESEARCHED);
+                    if (research_depth > reduced_depth)
+                        score = -negamax(board, -alpha - 1, -alpha,
+                                         research_depth, ply + 1, true, m,
+                                         !cut_node);
+                }
+            } else {
+                PROFILE_COUNT_IF(is_pv, PVS_SCOUTS);
+                score = -negamax(board, -alpha - 1, -alpha, new_depth,
+                                 ply + 1, true, m, !cut_node);
+            }
+
+            // Not after an abort: the score is no answer, and the search
+            // unwinds below.
+            if (is_pv && score > alpha && !abort_search_) {
+                PROFILE_COUNT(PVS_RESEARCHES);
+                score = -negamax(board, -beta, -alpha, new_depth,
+                                 ply + 1, true, m, false);
+                PROFILE_COUNT_IF(score <= alpha, PVS_RESEARCH_LOWS);
+            }
         }
         board.unmake_move(m);
 
@@ -1522,6 +3077,11 @@ Score Search::negamax(Board& board, Score alpha, Score beta,
         // Storing a score from an incomplete search would pollute the TT and
         // cause the next search to make decisions based on garbage results.
         if (abort_search_) return 0;
+
+        // A loss the tables proved (TABLEBASES, above): no move is worth
+        // more. SCORE_INFINITE, so never true, without one.
+        if (score > tb_ceiling)
+            score = tb_ceiling;
 
         if (score > best_score) {
             best_score = score;
@@ -1535,12 +3095,25 @@ Score Search::negamax(Board& board, Score alpha, Score beta,
             if (ply == 0) {
                 root_best_move_ = m;
 
+                // What the iteration proves, should it be interrupted
+                // (root_first_ and root_raised_, search.h): the first root
+                // move it completed -- since it began or last failed low --
+                // and the last one after it to beat alpha, with its score
+                // (its line is copied below, where the root's line is built).
+                if (root_first_ == MOVE_NONE)
+                    root_first_ = m;
+                else if (score > alpha) {
+                    root_raised_       = m;
+                    root_raised_score_ = score;
+                }
+
                 // new best: emit only when the move actually changes relative
                 // to the previous completed iteration. Without this guard,
                 // alpha resets to -INFINITY at the start of each depth, so
                 // the first alpha-raise would fire every iteration even for
-                // the same move. Also suppressed at depth 1 (no prior best).
-                if (current_depth_ > 1 && m != prev_best_move_) {
+                // the same move. Also suppressed at depth 1 (no prior best),
+                // and in the helpers, which print nothing.
+                if (index_ == 0 && current_depth_ > 1 && m != prev_best_move_) {
                     int64_t now = TM.elapsed_ms();
 
                     // Format elapsed time as h:mm:ss,ms for readability at
@@ -1555,21 +3128,16 @@ Score Search::negamax(Board& board, Score alpha, Score beta,
                                   (long long)hrs, (long long)mins,
                                   (long long)secs, (long long)ms);
 
-                    std::string score_str;
-                    if (is_mate_score(score)) {
-                        int mtm = (SCORE_MATE - std::abs(score) + 1) / 2;
-                        score_str = "mate " + std::to_string(score > 0 ? mtm : -mtm);
-                    } else {
-                        score_str = (score > 0 ? "+" : "") + std::to_string(score) + "cp";
-                    }
-                    int nps = (now > 0) ? int((stats_.nodes + stats_.qnodes) * 1000 / now) : 0;
+                    const std::string score_str = text_score(shown_score(score));
+                    const uint64_t nodes = search_nodes();
+                    uint64_t nps = (now > 0) ? nodes * 1000 / uint64_t(now) : 0;
                     std::cout << "info string new best: "
                               << board.move_to_san(m)
                               << " " << score_str
                               << " -- move " << legal_count
                               << "/" << root_move_count_
                               << " depth " << current_depth_
-                              << " nodes " << (stats_.nodes + stats_.qnodes)
+                              << " nodes " << nodes
                               << " nps " << nps
                               << " [" << time_buf << "]\n" << std::flush;
                     last_output_ms_    = now;
@@ -1595,7 +3163,35 @@ Score Search::negamax(Board& board, Score alpha, Score beta,
                     pv_table_[ply][j + 1] = pv_table_[ply + 1][j];
                 pv_length_[ply] = pv_length_[ply + 1] + 1;
 
+                // The line of the move an interrupted iteration would play
+                // (root_raised_pv_, search.h), kept apart: the aspiration
+                // window's next search clears the root's line as it starts.
+                if (ply == 0 && m == root_raised_) {
+                    std::copy(pv_table_[0], pv_table_[0] + pv_length_[0],
+                              root_raised_pv_);
+                    root_raised_pv_length_ = pv_length_[0];
+                }
+
                 if (alpha >= beta) {
+                    // Profile: the cutoff, the cutting move's place among the
+                    // moves searched (legal_count, 1 for the first) and its
+                    // kind, tested in the order the picker hands the kinds
+                    // out -- so a TT move that captures counts as the TT
+                    // move.
+                    PROFILE_COUNT(CUTOFFS);
+                    PROFILE_COUNT_IF(is_pv, CUTOFFS_PV);
+                    PROFILE_ADD(CUTOFF_PLACE_SUM, legal_count);
+                    PROFILE_COUNT_AT(
+                        SearchProfile::CUTOFF_AT_1 - 1
+                        + std::min(legal_count, SearchProfile::CUTOFF_BUCKETS));
+                    PROFILE_COUNT_AT(
+                          m == tt_move     ? SearchProfile::CUTOFF_BY_TT
+                        : is_capture || move_type(m) == PROMOTION
+                                           ? SearchProfile::CUTOFF_BY_CAPTURE
+                        : is_killer        ? SearchProfile::CUTOFF_BY_KILLER
+                        : m == countermove ? SearchProfile::CUTOFF_BY_COUNTER
+                        :                    SearchProfile::CUTOFF_BY_QUIET);
+
                     // Beta cutoff: update move ordering heuristics for quiet moves.
                     // Captures are already well-ordered by MVV-LVA; killers and
                     // history only apply to quiet moves (no capture, no promotion,
@@ -1612,12 +3208,15 @@ Score Search::negamax(Board& board, Score alpha, Score beta,
                         // +/-HISTORY_MAX asymptote in proportion to how far
                         // they already are, so values never saturate into
                         // indistinguishable clamps and stale entries decay as
-                        // new evidence accumulates. delta is clamped so a
-                        // single update cannot overshoot the asymptote
-                        // (depth^2 exceeds HISTORY_MAX only at theoretical
-                        // depths > 223); the multiply runs in 64-bit because
-                        // entry * delta does not fit 32 bits.
-                        int   delta = std::min(depth * depth, HISTORY_MAX);
+                        // new evidence accumulates. delta, HISTORY_BONUS_SCALE
+                        // times depth^2, is capped at HISTORY_BONUS_MAX, a
+                        // quarter of HISTORY_MAX (reached at depth 28); any
+                        // step up to HISTORY_MAX keeps a single update from
+                        // overshooting the asymptote. The multiply runs in
+                        // 64-bit: entry * delta would not fit 32 bits with a
+                        // cap near HISTORY_MAX.
+                        int   delta = std::min(HISTORY_BONUS_SCALE * depth * depth,
+                                               HISTORY_BONUS_MAX);
                         Color us    = board.side_to_move;
 
                         int& entry = history_[us][from_sq(m)][to_sq(m)];
@@ -1660,9 +3259,27 @@ Score Search::negamax(Board& board, Score alpha, Score beta,
                         }
                     }
 
+                    // Correction history (search.h): a cutoff is a lower
+                    // bound -- the node is worth at least best_score -- so
+                    // it says the evaluation was too low only when
+                    // best_score is above it, and only then trains. A
+                    // capture or a promotion that cuts off wins material
+                    // the evaluation was never meant to see, which is not
+                    // a miss of the position. Not in check (no static
+                    // evaluation), not at a singular verification (its
+                    // result leaves a move out), not with a mate or a
+                    // tablebase score (no evaluation's business), not once
+                    // aborted.
+                    if (   !in_check && excluded_[ply] == MOVE_NONE
+                        && !is_capture && move_type(m) != PROMOTION
+                        && !is_decisive_score(best_score) && !abort_search_
+                        && best_score > corrected_eval)
+                        update_correction(board, ply,
+                                          best_score - corrected_eval, depth);
+
                     // Store as lower bound: the real score may be even higher
                     if (excluded_[ply] == MOVE_NONE)
-                        TT.store(board.hash, best_move, best_score,
+                        tt_store(board.hash, best_move, best_score,
                                  stored_eval, depth, BOUND_LOWER, ply);
                     return alpha;
                 }
@@ -1682,20 +3299,54 @@ Score Search::negamax(Board& board, Score alpha, Score beta,
     // CHECKMATE AND STALEMATE
     // -------------------------------------------------------------------------
     if (legal_count == 0) {
+        PROFILE_COUNT(NO_LEGAL_MOVE);
         // in_check was computed before the move loop -- reuse it here.
         return in_check
             ? -SCORE_MATE + ply  // Checkmate: prefer faster mates (lower ply)
             : SCORE_DRAW;        // Stalemate
     }
 
+    // A win the tables proved (TABLEBASES, above): the node is worth at least
+    // that, whatever the moves searched reached. -SCORE_INFINITE, so never
+    // true, without one.
+    if (best_score < tb_floor)
+        best_score = tb_floor;
+
     // -------------------------------------------------------------------------
     // STORE IN TRANSPOSITION TABLE
     // -------------------------------------------------------------------------
-    // EXACT if we improved alpha; UPPER if no move improved alpha (all failed low)
+    // EXACT if we improved alpha; UPPER if no move improved alpha (all failed
+    // low). Against alpha as the node received it (orig_alpha): a win the
+    // tables raised it to and no move beat is still an exact result.
     BoundType bound = (best_score <= orig_alpha) ? BOUND_UPPER : BOUND_EXACT;
     if (excluded_[ply] == MOVE_NONE)
-        TT.store(board.hash, best_move, best_score, stored_eval,
+        tt_store(board.hash, best_move, best_score, stored_eval,
                  depth, bound, ply);
+
+    // Correction history (search.h): train on the node's result, with the
+    // same guards as at the cutoff above. An exact result trains either way,
+    // unless its best move captures or promotes -- material won, not a
+    // misjudged position. A fail-low is an upper bound -- the node is worth
+    // at most best_score -- so it trains only when best_score is below the
+    // corrected evaluation, the one direction it can tell.
+    if (   !in_check && excluded_[ply] == MOVE_NONE
+        && !is_decisive_score(best_score) && !abort_search_)
+    {
+        const bool tactical = bound == BOUND_EXACT && best_move != MOVE_NONE
+                           && (   board.piece_at(to_sq(best_move)) != NO_PIECE
+                               || move_type(best_move) == EN_PASSANT
+                               || move_type(best_move) == PROMOTION);
+        const int residual = best_score - corrected_eval;
+        if (!tactical && (bound == BOUND_EXACT || residual < 0))
+            update_correction(board, ply, residual, depth);
+    }
+
+    // Profile: how the node ended, and for a fail-low how many moves it
+    // searched before giving up.
+    PROFILE_COUNT_IF(bound == BOUND_UPPER, FAIL_LOWS);
+    PROFILE_COUNT_IF(bound == BOUND_UPPER && is_pv, FAIL_LOWS_PV);
+    PROFILE_ADD(FAIL_LOW_MOVES, bound == BOUND_UPPER ? legal_count : 0);
+    PROFILE_COUNT_IF(bound == BOUND_EXACT, EXACTS);
 
     return best_score;
 }
@@ -1703,29 +3354,116 @@ Score Search::negamax(Board& board, Score alpha, Score beta,
 // =============================================================================
 // PER-GAME RESET
 // =============================================================================
-// Called from ucinewgame, with the search thread already joined by the
-// caller. Clears the tables whose signal deliberately persists across
-// searches within a game -- today, the continuation history (clearing its
-// 3.5 MB on every "go" would cost ~0.5 ms per move for nothing; the signal
-// learned earlier in the game is exactly what later moves want). Per-search
-// resets (killers, butterfly history, countermoves) live at the top of go().
-void Search::new_game() {
+// Called from ucinewgame and bench (through Search::new_game(), each worker
+// on its own thread), with every search thread idle. Clears the tables
+// whose signal deliberately persists across searches within a game -- the
+// continuation history (clearing its 3.5 MB on every "go" would cost ~0.5 ms
+// per move for nothing; the signal learned earlier in the game is exactly
+// what later moves want), the correction history, for the same reason: how
+// the evaluation misjudges this game's positions is learned over the game,
+// and the butterfly history, which each search only halves. Per-search resets
+// (killers, countermoves) and the butterfly's halving live in
+// reset_search_state(), at the start of every search. The correction
+// history's position tables are the pool's: Search::new_game() clears them.
+void SearchWorker::new_game() {
     std::memset(conthist_, 0, sizeof(conthist_));
+    std::memset(history_, 0, sizeof(history_));
+    std::memset(corr_move_, 0, sizeof(corr_move_));
+}
+
+// =============================================================================
+// PV OUTPUT
+// =============================================================================
+// Prints " pv" and the moves of a line, in UCI notation, for an info line:
+// the last completed iteration's line (pv_table_[0]), and the line of the
+// move an interrupted iteration proved better when go() plays it
+// (root_raised_pv_). We walk a copy of the board and verify each move with
+// is_legal() in the correct intermediate position (moves at ply > 0 are
+// only legal in their own positions, not at the root).
+// A seen[] array seeded with the full game history and root hash
+// detects repetitions: if any resulting position was seen before,
+// the move is not printed and the walk stops.
+static void print_pv_line(const Board& board, const Move* line, int length) {
+    std::cout << " pv";
+    Board pv_board = board;
+
+    // Seed seen[] with the full game history plus the root position.
+    // history[i].hash is the hash BEFORE move i was made, covering
+    // all positions the opponent can claim threefold repetition on.
+    // We then check after each make_move() whether the resulting hash
+    // appears in seen[]. If so, the move leads to a repeated position
+    // and we stop WITHOUT printing it -- the engine will not play past
+    // that point in a real game.
+    uint64_t seen[MAX_GAME_HISTORY + MAX_PLY + 2];
+    int      seen_count = 0;
+    for (int i = 0; i < pv_board.history_ply; i++)
+        seen[seen_count++] = pv_board.history[i].hash;
+    seen[seen_count++] = pv_board.hash;  // root position itself
+
+    for (int i = 0; i < length; i++) {
+        Move pv_move = line[i];
+        if (!pv_board.is_legal(pv_move)) break;
+
+        // Make the move first, then check for repetition.
+        // Checking before make_move() would test the position we're
+        // leaving, not the one we're entering -- wrong in both directions.
+        pv_board.make_move(pv_move);
+
+        bool repeated = false;
+        for (int j = 0; j < seen_count; j++) {
+            if (seen[j] == pv_board.hash) { repeated = true; break; }
+        }
+        if (repeated) break;
+
+        if (seen_count < MAX_GAME_HISTORY + MAX_PLY + 2)
+            seen[seen_count++] = pv_board.hash;
+
+        Square from = from_sq(pv_move);
+        Square to   = to_sq(pv_move);
+        std::cout << ' '
+                  << char('a' + file_of(from))
+                  << char('1' + rank_of(from))
+                  << char('a' + file_of(to))
+                  << char('1' + rank_of(to));
+        if (move_type(pv_move) == PROMOTION) {
+            const char promo[] = "nbrq";
+            std::cout << promo[promotion_type(pv_move) - KNIGHT];
+        }
+    }
 }
 
 // =============================================================================
 // ITERATIVE DEEPENING -- TOP LEVEL
 // =============================================================================
-// Search at depth 1, 2, 3, ... until time runs out.
+// Search at depth 1, 2, 3, ... until a limit stops it: the time manager's
+// limits, the depth limit ("go depth"), the node limit ("go nodes"), or a
+// "stop" command. Two shortcuts answer without a full search: a single
+// legal move, or a single move the tablebases keep at the root (played
+// at once), and a mate in 1 (the loop stops). Under "go infinite"
+// bestmove must wait for "stop", so the single-move shortcut is skipped
+// and the search goes on, showing the real score of the forced line; a
+// mate in 1 still ends the loop, and the caller waits idle for "stop"
+// before printing bestmove.
 // Each iteration uses results from the previous one (via the TT) to search
 // more efficiently. If time expires mid-search, we use the last fully
 // completed iteration's result.
+//
+// This is the main thread's search. With helpers (the pool's other threads,
+// Lazy SMP), it starts them once it knows there is something to search --
+// after the single-move shortcut -- and stops them when its loop ends,
+// whatever ended it, before the summary of an interrupted search: the
+// node count printed there is then the exact total of every thread. Until
+// then the output shows the helpers' counts as they last published them.
+// The helpers search on their own (help()), filling the transposition
+// table this search reads; the move, the score and every decision of the
+// time manager remain this search's.
 //
 // Best move resolution per iteration (priority order):
 //   1. root_best_move_: set directly in negamax() when ply==0 finds a new best.
 //      Always comes from the actual move loop -- we never do TT early returns
 //      at the root, so this is guaranteed to be a legal move in the position.
-//   2. safe_move: pre-seeded before the loop with the first legal move.
+//   2. safe_move: pre-seeded before the loop with the first legal move --
+//      at a root the tablebases ranked, the first move they kept.
 //      Last resort -- guarantees bestmove is never "0000" under any circumstances,
 //      including if depth 1 aborts before finding any move (extreme time pressure).
 //
@@ -1737,36 +3475,26 @@ void Search::new_game() {
 //     (the engine found something bad and needs time to find a response).
 //   Both extensions can apply in the same iteration (multiplicative).
 
-SearchResult Search::go(Board& board) {
-    // Reset all per-search state. Everything that accumulates within a single
-    // go() call (node counters, abort flag, output timestamps, the iteration
-    // depth and root move count, and the easy-move / mate-reduction tracking
-    // used by time management) starts from a clean slate so results from a
-    // previous search cannot leak into this one.
-    stats_             = SearchStats{};
-    abort_search_      = false;
-    last_output_ms_    = 0;
-    last_heartbeat_ms_ = 0;
-    current_depth_     = 0;
-    root_move_count_   = 0;
-    prev_best_move_    = MOVE_NONE;
-    stable_iters_             = 0;
-    easy_cumulative_          = 1.0;
-    mate_reduction_applied_   = false;
+SearchResult SearchWorker::go(Board& board) {
+    // Reset all per-search state (reset_search_state()): everything that
+    // accumulates within a single search starts from a clean slate, so
+    // results from a previous search cannot leak into this one.
+    reset_search_state();
 
-    // Clear killer, history, and countermove tables: entries from a previous
-    // position are irrelevant and can mislead move ordering for the new
-    // position. countermoves_ is filled with zeros, which corresponds to
-    // MOVE_NONE (no countermove known yet).
-    std::memset(killers_,      0, sizeof(killers_));
-    std::memset(history_,      0, sizeof(history_));
-    std::memset(countermoves_, 0, sizeof(countermoves_));
-    // conthist_ is deliberately NOT reset here: its signal persists across
-    // searches within a game and is cleared per game in new_game().
+    // The node limit of this search ("go nodes N"; 0 = none), copied once
+    // so negamax() and quiescence() test a member of their own: node_limit_,
+    // exact at every node, when this thread searches alone; with helpers,
+    // shared_node_limit_, the total of every thread, which poll_stop()
+    // tests every 2048 nodes.
+    const bool with_helpers = pool_.active_ > 1;
+    node_limit_        = with_helpers ? 0 : TM.node_limit;
+    shared_node_limit_ = with_helpers ? TM.node_limit : 0;
 
     // Advance TT generation. Entries written or refreshed before this point
     // belong to a previous search and are now eligible for replacement by
     // aging if a slot is contested. See tt.cpp store() / probe() for details.
+    // Before the helpers start (below), which read the generation as they
+    // probe and store: the pool's dispatch orders this write before them.
     TT.new_search();
 
     TM.start(board.side_to_move);
@@ -1777,6 +3505,9 @@ SearchResult Search::go(Board& board) {
     Move         last_move  = MOVE_NONE;
     Move         prev_move  = MOVE_NONE;
     int          last_depth = 0;
+    // The move an interrupted iteration proved better than the last
+    // completed one's, when it is played instead (see the loop's end).
+    Move         reused_move = MOVE_NONE;
 
     // Pre-seed safe_move with the first legal move before the search starts.
     // Last-resort fallback -- guarantees bestmove is never "0000" even if depth 1
@@ -1795,14 +3526,73 @@ SearchResult Search::go(Board& board) {
         }
     }
 
-    // Forced move: only one legal move exists. No point searching -- play it
-    // immediately without spending any time. Every millisecond saved here is
-    // banked for future moves where there IS a choice.
+    // -------------------------------------------------------------------------
+    // TABLEBASES AT THE ROOT
+    // -------------------------------------------------------------------------
+    // A root the tables know -- no more pieces than the search probes, no
+    // castling rights -- has its moves ranked by them (Syzygy::rank_root()),
+    // and the search keeps to the moves of the best rank: every thread skips
+    // the others at the root (negamax(), Search::root_move_allowed()). Among
+    // the wins the 50-move rule leaves safe the search chooses as anywhere
+    // else; a win that must hurry keeps only the moves that reach its next
+    // capture or pawn move soonest (syzygy.h). The root's move count, the
+    // fallback move and the single-move shortcut below count the kept moves
+    // alone. SyzygyProbeDepth does not apply here: the root is ranked
+    // whatever the depth.
+    //
+    // With the DTZ tables, or a root that is not a win, the tree is not
+    // probed for the rest of this search (tb_cardinality_ to 0): the ranking
+    // already keeps the result, move after move, and probes in the tree
+    // would only cost time and hide behind their scores what the search
+    // sees on the way to the mate. Only a win the WDL tables ranked -- they
+    // know nothing of the distance to the next capture or pawn move -- keeps
+    // them, to keep the win as the search goes.
+    //
+    // The ranking probed every legal move, each a tablebase hit. One line
+    // says what it found:
+    //   info string Syzygy: root in the tables (DTZ), win, 3 of 18 moves searched
+    // with WDL for the WDL tables, and the result one of win, cursed win,
+    // draw, blessed loss and loss; a single move kept, outside "go
+    // infinite", is "1 of 18 moves: played at once".
+    if (   pool_.tb_cardinality_ > 0 && board.castling_rights == 0
+        && popcount(board.by_color[WHITE] | board.by_color[BLACK]) <= pool_.tb_cardinality_
+        && Syzygy::rank_root(board, pool_.tb_root_))
+    {
+        const Syzygy::RootRanking& root = pool_.tb_root_;
+        // The tables' move generator and Facon's agree on the legal moves.
+        assert(root.legal == legal_root_count);
+
+        stats_.tbhits   += uint64_t(root.legal);
+        legal_root_count = root.count;
+        safe_move        = root.moves[0];
+        if (root.by_dtz || root.result != Syzygy::Wdl::WIN)
+            pool_.tb_cardinality_ = 0;
+
+        std::cout << "info string Syzygy: root in the tables ("
+                  << (root.by_dtz ? "DTZ" : "WDL") << "), "
+                  << wdl_name(root.result) << ", "
+                  << root.count << " of " << root.legal << " moves"
+                  << ((root.count == 1 && !TM.wait_for_stop) ? ": played at once"
+                                                             : " searched")
+                  << "\n" << std::flush;
+    }
+
+    // Forced move: only one legal move exists, or only one the tables kept
+    // (above). No point searching -- play it immediately without spending
+    // any time. Every millisecond saved here is banked for future moves
+    // where there IS a choice.
     // Emit a minimal info line so GUIs and match runners (fastchess, cutechess)
     // can extract a score -- some crash or warn if bestmove arrives without any
     // preceding info line.
-    if (legal_root_count == 1) {
-        std::cout << "info depth 0 score cp 0 nodes 0 time 0 pv "
+    // Not under "go infinite" (TM.wait_for_stop): bestmove must wait for
+    // "stop" anyway, so nothing is saved, and searching normally gives the
+    // GUI the real score and line of the forced move to show while it
+    // waits, instead of the placeholder "score cp 0" printed below.
+    if (legal_root_count == 1 && !TM.wait_for_stop) {
+        // The score: 0, a placeholder -- or the tables' verdict, when the
+        // move is the one their ranking left (shown_score()).
+        std::cout << "info depth 0 score " << uci_score(shown_score(0))
+                  << " nodes 0 time 0 pv "
                   << move_to_uci(safe_move) << "\n" << std::flush;
         result.best_move = safe_move;
         result.score     = 0;
@@ -1818,97 +3608,45 @@ SearchResult Search::go(Board& board) {
     int max_depth = (TM.depth_limit > 0) ? std::min(TM.depth_limit, MAX_PLY - 1)
                                          : MAX_PLY - 1;
 
+    // There is a search to run: the helpers start on the same position.
+    // They have no limit of their own, the depth limit included -- they
+    // search until stop_helpers(), after this loop.
+    pool_.start_helpers();
+
     for (int depth = 1; depth <= max_depth; depth++) {
-        // Reset per-iteration state.
-        // root_best_move_ must start as MOVE_NONE so we can detect whether
-        // negamax() reached the move loop at the root or returned via TT hit.
-        // pv_length_ must be zeroed so stale PV lines from the previous
-        // iteration do not bleed into the new one at any ply.
-        stats_.seldepth = depth;
-        root_best_move_ = MOVE_NONE;
-        current_depth_  = depth;
-        std::memset(pv_length_, 0, sizeof(pv_length_));
+        // Reset per-iteration state (begin_iteration()).
+        begin_iteration(depth);
 
         // Legal move count at root: computed once before the loop.
         root_move_count_ = legal_root_count;
 
-        // Aspiration windows: search with a narrow window around the previous
-        // iteration's score. Saves nodes when the true score is close to the
-        // expected value. On failure, widen the window on the failing side and
-        // re-search. Only applied at depth >= 4 -- below that scores are too
-        // unstable to narrow around.
-        Score score;
+        // The iteration: aspiration_search() searches it with the window
+        // around the last completed iteration's score, widening it until
+        // the score falls inside, and counts the window's fail-highs for
+        // the time manager (below).
         int aw_fail_highs = 0;  // Count fail-highs for TM extension
-        if (depth < 4 || last_score == 0 || is_mate_score(last_score)) {
-            // Full window for early depths, no prior score, or when the previous
-            // score was a mate. Mate scores near +/-SCORE_MATE would make the
-            // window wrap around or sit entirely outside the valid range, causing
-            // unnecessary re-searches or pathological behavior.
-            score = negamax(board, -SCORE_INFINITE, SCORE_INFINITE, depth, 0);
-        } else {
-            // Start with a narrow window centered on the previous score.
-            Score alpha_asp = last_score - ASP_WINDOW;
-            Score beta_asp  = last_score + ASP_WINDOW;
-            Score delta     = ASP_WINDOW;
-
-            while (true) {
-                score = negamax(board, alpha_asp, beta_asp, depth, 0);
-
-                // Abort propagation: if the search was aborted, exit immediately.
-                if (abort_search_) break;
-
-                if (score <= alpha_asp) {
-                    // Fail-low: score is below our window. Widen on the low side only.
-                    // Do NOT modify beta_asp -- squeezing the upper bound risks an
-                    // artificial fail-high on re-search (yo-yo effect) when TT and
-                    // LMR interactions cause the score to rebound above the narrowed
-                    // ceiling. Standard: only ever widen in the failing direction.
-                    int old_alpha = alpha_asp;
-                    alpha_asp = std::max(score - delta, -SCORE_INFINITE);
-                    delta    *= 2;
-
-                    // Format the elapsed time as h:mm:ss,ms for the log line.
-                    // This compact inline block (pure integer arithmetic, no
-                    // allocation) recurs in several info-string sites below;
-                    // it mirrors format_time() in timeman.cpp, which is static
-                    // there and not visible across translation units.
-                    char t_now[32];
-                    { int64_t ms=TM.elapsed_ms(); int64_t s=(ms/1000)%60,m=(ms/60000)%60,h=ms/3600000,ms3=ms%1000;
-                      std::snprintf(t_now,sizeof(t_now),"%lld:%02lld:%02lld,%03lld",(long long)h,(long long)m,(long long)s,(long long)ms3); }
-                    std::cout << "info string AW: fail-low"
-                              << " depth " << depth
-                              << " score " << (score > 0 ? "+" : "") << score << "cp"
-                              << " -- window [" << old_alpha << ", " << beta_asp << "]"
-                              << " -> [" << alpha_asp << ", " << beta_asp << "]"
-                              << " delta " << delta
-                              << " [" << t_now << "]\n" << std::flush;
-                } else if (score >= beta_asp) {
-                    // Fail-high: score is above our window. Widen on the high side only.
-                    int old_beta = beta_asp;
-                    beta_asp = std::min(score + delta, SCORE_INFINITE);
-                    delta   *= 2;
-                    aw_fail_highs++;
-
-                    char t_now[32];
-                    { int64_t ms=TM.elapsed_ms(); int64_t s=(ms/1000)%60,m=(ms/60000)%60,h=ms/3600000,ms3=ms%1000;
-                      std::snprintf(t_now,sizeof(t_now),"%lld:%02lld:%02lld,%03lld",(long long)h,(long long)m,(long long)s,(long long)ms3); }
-                    std::cout << "info string AW: fail-high"
-                              << " depth " << depth
-                              << " score " << (score > 0 ? "+" : "") << score << "cp"
-                              << " -- window [" << alpha_asp << ", " << old_beta << "]"
-                              << " -> [" << alpha_asp << ", " << beta_asp << "]"
-                              << " delta " << delta
-                              << " [" << t_now << "]\n" << std::flush;
-                } else {
-                    // Score is inside the window -- search is complete for this depth.
-                    break;
-                }
-            }
-        }
+        Score score = aspiration_search(board, depth, last_score, aw_fail_highs);
 
         // Discard incomplete results: if aborted mid-iteration the score and
         // root_best_move_ are unreliable -- keep the last fully completed result.
         // Depth 1 is never discarded since there is no prior fallback.
+        //
+        // Except one thing the interrupted iteration did prove: when it
+        // searched the last completed iteration's best move first -- since
+        // it began or last failed low -- and then a different root move beat
+        // alpha, that move is better at this depth (root_raised_, search.h),
+        // and it is played instead. last_score stays the completed
+        // iteration's -- the new move's score is only a lower bound for this
+        // depth --; the output below shows the new move's own
+        // (root_raised_score_).
+        if (abort_search_ && depth > 1 && root_raised_ != MOVE_NONE
+            && root_first_ == last_move && root_raised_ != last_move
+            && board.is_legal(root_raised_)) {
+            reused_move = root_raised_;
+            last_move   = root_raised_;
+            safe_move   = root_raised_;
+            record_interrupted(root_raised_);
+        }
         if (abort_search_ && depth > 1) break;
 
         // root_best_move_ is always set from the move loop at ply 0 -- we never
@@ -1928,81 +3666,38 @@ SearchResult Search::go(Board& board) {
         last_score = score;
         last_depth = depth;
 
-        int elapsed = TM.elapsed_ms();
-        uint64_t total_nodes = stats_.nodes + stats_.qnodes;
-        int nps     = (elapsed > 0) ? int(total_nodes * 1000 / elapsed) : 0;
+        // The iteration's result, as the vote among the threads reads it
+        // (opinion_).
+        record_iteration(last_move, score, depth);
+
+        // The nodes of every thread: the helpers' as they last published
+        // them (search_nodes()).
+        int64_t elapsed = TM.elapsed_ms();
+        uint64_t total_nodes = search_nodes();
+        // 64 bits, as every nps the search prints: with hundreds of threads
+        // the total can pass 2^31 nodes per second, beyond an int.
+        uint64_t nps = (elapsed > 0) ? total_nodes * 1000 / uint64_t(elapsed) : 0;
 
         // UCI info line
         std::cout << "info depth "   << depth
                   << " seldepth "    << stats_.seldepth;
 
-        if (is_mate_score(last_score)) {
-            int moves_to_mate = (SCORE_MATE - std::abs(last_score) + 1) / 2;
-            std::cout << " score mate "
-                      << (last_score > 0 ? moves_to_mate : -moves_to_mate);
-        } else {
-            std::cout << " score cp " << last_score;
-        }
+        // The score as the output shows it (shown_score(), search.h).
+        std::cout << " score " << uci_score(shown_score(last_score));
 
         std::cout << " nodes "    << total_nodes
-                  << " nps "      << nps
-                  << " time "     << elapsed
+                  << " nps "      << nps;
+        // The tablebase hits, every thread's, when this search uses the
+        // tables.
+        if (pool_.tb_in_use())
+            std::cout << " tbhits " << search_tbhits();
+        std::cout << " time "     << elapsed
                   << " hashfull " << TT.hashfull();
 
-        // Print the full PV line from the triangular PV array.
-        // We walk a copy of the board and verify each move with is_legal()
-        // in the correct intermediate position (moves at ply > 0 are only
-        // legal in their own positions, not at the root).
-        // A seen[] array seeded with the full game history and root hash
-        // detects repetitions: if any resulting position was seen before,
-        // the move is not printed and the walk stops.
+        // Print the full PV line from the triangular PV array
+        // (print_pv_line()).
         if (pv_length_[0] > 0) {
-            std::cout << " pv";
-            Board pv_board = board;
-
-            // Seed seen[] with the full game history plus the root position.
-            // history[i].hash is the hash BEFORE move i was made, covering
-            // all positions the opponent can claim threefold repetition on.
-            // We then check after each make_move() whether the resulting hash
-            // appears in seen[]. If so, the move leads to a repeated position
-            // and we stop WITHOUT printing it -- the engine will not play past
-            // that point in a real game.
-            uint64_t seen[MAX_GAME_HISTORY + MAX_PLY + 2];
-            int      seen_count = 0;
-            for (int i = 0; i < pv_board.history_ply; i++)
-                seen[seen_count++] = pv_board.history[i].hash;
-            seen[seen_count++] = pv_board.hash;  // root position itself
-
-            for (int i = 0; i < pv_length_[0]; i++) {
-                Move pv_move = pv_table_[0][i];
-                if (!pv_board.is_legal(pv_move)) break;
-
-                // Make the move first, then check for repetition.
-                // Checking before make_move() would test the position we're
-                // leaving, not the one we're entering -- wrong in both directions.
-                pv_board.make_move(pv_move);
-
-                bool repeated = false;
-                for (int j = 0; j < seen_count; j++) {
-                    if (seen[j] == pv_board.hash) { repeated = true; break; }
-                }
-                if (repeated) break;
-
-                if (seen_count < MAX_GAME_HISTORY + MAX_PLY + 2)
-                    seen[seen_count++] = pv_board.hash;
-
-                Square from = from_sq(pv_move);
-                Square to   = to_sq(pv_move);
-                std::cout << ' '
-                          << char('a' + file_of(from))
-                          << char('1' + rank_of(from))
-                          << char('a' + file_of(to))
-                          << char('1' + rank_of(to));
-                if (move_type(pv_move) == PROMOTION) {
-                    const char promo[] = "nbrq";
-                    std::cout << promo[promotion_type(pv_move) - KNIGHT];
-                }
-            }
+            print_pv_line(board, pv_table_[0], pv_length_[0]);
         } else if (last_move != MOVE_NONE && board.is_legal(last_move)) {
             // Fallback: PV array empty but we have a best move from the root.
             // Should not happen in normal search but guards against edge cases
@@ -2031,26 +3726,22 @@ SearchResult Search::go(Board& board) {
         // iterative deepening loop and play the move immediately. This is
         // orthogonal to the existing "mate found" reduction (which only fires
         // at depth >= 10 and reduces, rather than aborts, the search).
+        // Under "go infinite" (TM.wait_for_stop) the search stops here too:
+        // a mate in 1 is final, and searching on would only spend CPU on
+        // the same answer. UCI forbids sending bestmove before "stop" in that
+        // mode, so the caller (uci.cpp) holds it, waiting idle, until "stop"
+        // or "quit" arrives. Only the message differs, since nothing is
+        // played yet.
         if (last_score == SCORE_MATE - 1) {
             char t_now[32];
             { int64_t ms=TM.elapsed_ms(); int64_t s=(ms/1000)%60,m=(ms/60000)%60,h=ms/3600000,ms3=ms%1000;
               std::snprintf(t_now,sizeof(t_now),"%lld:%02lld:%02lld,%03lld",(long long)h,(long long)m,(long long)s,(long long)ms3); }
-            std::cout << "info string TM: mate-in-1 found -- playing instantly"
+            std::cout << (TM.wait_for_stop
+                            ? "info string TM: mate-in-1 found -- search stopped, waiting for stop"
+                            : "info string TM: mate-in-1 found -- playing instantly")
                       << " [" << t_now << "]\n" << std::flush;
             break;
         }
-
-#ifdef FACON_DEBUG
-        // Diagnostic stats for this iteration. Counters are cumulative across
-        // all iterations -- shows the running total, not per-iteration delta.
-        std::cout << "info string ST: depth " << depth
-                  << " lmr " << stats_.lmr_attempted
-                  << "/" << stats_.lmr_re_searched
-                  << " nmp " << stats_.nmp_attempted
-                  << "/" << stats_.nmp_cutoffs
-                  << " tt_cut " << stats_.tt_cutoffs
-                  << "\n" << std::flush;
-#endif
 
         // -------------------------------------------------------------------------
         // DYNAMIC TIME MANAGEMENT
@@ -2112,7 +3803,9 @@ SearchResult Search::go(Board& board) {
             if (is_mate_score(last_score) && last_score > 0
                 && !mate_reduction_applied_)
             {
-                TM.reduce_time(0.05, "mate found");
+                // Certain: also applies with a fixed movetime, where a
+                // found mate is the one reason to answer early.
+                TM.reduce_time(0.05, "mate found", /*certain=*/true);
                 mate_reduction_applied_ = true;
             } else if (!is_mate_score(last_score)) {
                 // Progressive easy-move: track stable iterations where
@@ -2144,6 +3837,11 @@ SearchResult Search::go(Board& board) {
         if (TM.soft_stop()) break;
     }
 
+    // The search is over, whatever ended it: the helpers stop, and once
+    // stop_helpers() returns their counts are final, so the summary below
+    // prints the exact total.
+    pool_.stop_helpers();
+
     // -------------------------------------------------------------------------
     // Final summary on aborted iteration
     // -------------------------------------------------------------------------
@@ -2161,24 +3859,49 @@ SearchResult Search::go(Board& board) {
     // Two lines:
     //   - "info depth" with the depth at which the search was aborted
     //     (last_depth + 1). Nodes / time / nps / hashfull are in raw UCI
-    //     units (parseable by GUIs).
+    //     units (parseable by GUIs). When the move played is the one the
+    //     interrupted iteration proved better, the line also carries that
+    //     move's score there -- a lower bound for the position at that
+    //     depth, marked "lowerbound" as UCI allows -- and its line, so that
+    //     the last line printed begins with the move played.
     //   - "info string" with a human-readable summary. Nodes / nps shown as
-    //     M (one decimal), time as h:mm:ss,ms. Score is from the last
-    //     completed iteration -- partial iterations are not trusted and
-    //     their scores are discarded by the loop above.
+    //     M (one decimal), time as h:mm:ss,ms. The score is the last
+    //     completed iteration's -- partial iterations are not trusted and
+    //     their scores are discarded by the loop above --, or, when the
+    //     interrupted one proved another move better, that move's, as on
+    //     the info line: the summary names the move and gives its score as
+    //     a bound ("or better").
     if (abort_search_) {
-        uint64_t total_nodes = stats_.nodes + stats_.qnodes;
-        int      elapsed     = TM.elapsed_ms();
-        int      nps         = (elapsed > 0) ? int(total_nodes * 1000 / elapsed) : 0;
+        uint64_t total_nodes = search_nodes();
+        int64_t  elapsed     = TM.elapsed_ms();
+        uint64_t nps         = (elapsed > 0) ? total_nodes * 1000 / uint64_t(elapsed) : 0;
         int      aborted_at  = last_depth + 1;
 
+        // The score the two lines show (above): the last completed
+        // iteration's, or the move played's when it is the one the
+        // interrupted iteration proved better.
+        const Score shown = (reused_move != MOVE_NONE) ? root_raised_score_
+                                                       : last_score;
+
         // UCI-parseable info line: raw nodes/time/nps for parsers.
-        std::cout << "info depth "  << aborted_at
-                  << " nodes "      << total_nodes
-                  << " nps "        << nps
-                  << " time "       << elapsed
-                  << " hashfull "   << TT.hashfull()
-                  << "\n";
+        std::cout << "info depth "  << aborted_at;
+        // A score the tables give is exact: no "lowerbound" (shown_score(),
+        // search.h), nor "or better" in the summary below.
+        if (reused_move != MOVE_NONE) {
+            std::cout << " seldepth " << stats_.seldepth;
+            std::cout << " score " << uci_score(shown_score(shown));
+            if (!table_shown(shown))
+                std::cout << " lowerbound";
+        }
+        std::cout << " nodes "      << total_nodes
+                  << " nps "        << nps;
+        if (pool_.tb_in_use())
+            std::cout << " tbhits " << search_tbhits();
+        std::cout << " time "       << elapsed
+                  << " hashfull "   << TT.hashfull();
+        if (reused_move != MOVE_NONE)
+            print_pv_line(board, root_raised_pv_, root_raised_pv_length_);
+        std::cout << "\n";
 
         // Format elapsed as h:mm:ss,ms for human readability (same format
         // as TM messages and AW fail-low/high info strings).
@@ -2194,24 +3917,669 @@ SearchResult Search::go(Board& board) {
                   << ((total_nodes / 100000) % 10) << "M nodes, "
                   << t_elapsed << ", "
                   << (nps / 1000000) << "."
-                  << ((nps / 100000) % 10) << "M nps"
-                  << " -- using score from depth " << last_depth << ": ";
+                  << ((nps / 100000) % 10) << "M nps -- ";
 
-        if (is_mate_score(last_score)) {
-            int moves_to_mate = (SCORE_MATE - std::abs(last_score) + 1) / 2;
-            std::cout << "mate " << (last_score > 0 ? moves_to_mate : -moves_to_mate);
-        } else {
-            std::cout << (last_score > 0 ? "+" : "") << last_score << "cp";
-        }
+        // The move played instead of the last completed iteration's, when
+        // the interrupted iteration proved it better, with its score there;
+        // otherwise the last completed iteration's score.
+        if (reused_move != MOVE_NONE)
+            std::cout << "playing " << board.move_to_san(reused_move)
+                      << ", which beat depth " << last_depth
+                      << "'s move at depth " << aborted_at << ": ";
+        else
+            std::cout << "using score from depth " << last_depth << ": ";
+
+        std::cout << text_score(shown_score(shown));
+        if (reused_move != MOVE_NONE && !table_shown(shown))
+            std::cout << " or better";
         std::cout << "\n" << std::flush;
     }
 
-    // Final bestmove: prefer last_move (best from last completed iteration),
-    // fall back to safe_move (pre-seeded first legal move) if nothing better
-    // was found. This guarantees bestmove is never "0000".
+    // Final bestmove: prefer last_move (best from last completed iteration,
+    // or the move an interrupted one proved better), fall back to safe_move
+    // (pre-seeded first legal move) if nothing better was found. This
+    // guarantees bestmove is never "0000".
     result.best_move = (last_move != MOVE_NONE) ? last_move : safe_move;
     result.score     = last_score;
     result.depth     = last_depth;
 
+    // With helpers, the threads vote for the move (Search::vote()) -- except
+    // under a depth limit, where the answer is the main thread's search to
+    // that depth: the helpers, which have no limit of their own, may be
+    // deeper. When the vote picks another move than the main thread's, its
+    // reporting thread's line is printed last, so the last line begins with
+    // the move played, as GUIs and match runners expect, and a summary
+    // names the vote and the main thread's own choice.
+    if (with_helpers && TM.depth_limit == 0) {
+        const Search::VoteResult vote = pool_.vote();
+        const RootOpinion& chosen = pool_.opinion_of(vote.thread);
+        if (vote.thread != 0 && chosen.move != result.best_move) {
+            const uint64_t total_nodes = search_nodes();
+            const int64_t  elapsed     = TM.elapsed_ms();
+            const uint64_t nps = (elapsed > 0) ? total_nodes * 1000 / uint64_t(elapsed) : 0;
+
+            // The scores as the output shows them (shown_score(), search.h):
+            // one the tables give is exact, with no "lowerbound" nor "or
+            // better".
+            std::cout << "info depth " << chosen.depth
+                      << " score " << uci_score(shown_score(chosen.score));
+            if (chosen.lower_bound && !table_shown(chosen.score))
+                std::cout << " lowerbound";
+            std::cout << " nodes "    << total_nodes
+                      << " nps "      << nps;
+            if (pool_.tb_in_use())
+                std::cout << " tbhits " << search_tbhits();
+            std::cout << " time "     << elapsed
+                      << " hashfull " << TT.hashfull();
+            print_pv_line(board, chosen.pv, chosen.pv_length);
+            std::cout << "\n";
+
+            // The main thread's own choice: its opinion, or, before it
+            // completed an iteration, the fallback move.
+            std::cout << "info string vote: playing " << board.move_to_san(chosen.move)
+                      << " " << text_score(shown_score(chosen.score))
+                      << (chosen.lower_bound && !table_shown(chosen.score)
+                              ? " or better" : "")
+                      << " at depth " << chosen.depth
+                      << ", the move of " << vote.supporters << " of "
+                      << vote.voters << " threads; the main thread's was "
+                      << board.move_to_san(result.best_move);
+            if (opinion_.depth > 0)
+                std::cout << " " << text_score(shown_score(opinion_.score))
+                          << (opinion_.lower_bound && !table_shown(opinion_.score)
+                                  ? " or better" : "")
+                          << " at depth " << opinion_.depth;
+            std::cout << "\n" << std::flush;
+
+            result.best_move = chosen.move;
+            result.score     = chosen.score;
+            result.depth     = chosen.depth;
+        }
+    }
+
     return result;
 }
+
+// =============================================================================
+// ITERATIVE DEEPENING -- the parts go() and help() share
+// =============================================================================
+
+// Everything that accumulates within a single search starts from a clean
+// slate: node and tablebase-hit counters (and the counts published from
+// them), abort flag, output timestamps, the iteration depth and root move
+// count, and the easy-move / mate-reduction tracking used by time
+// management. The helpers never print and never manage time, but resetting
+// those few fields costs nothing and keeps one reset for every search.
+void SearchWorker::reset_search_state() {
+    stats_             = SearchStats{};
+    abort_search_      = false;
+    nodes_published_.store(0, std::memory_order_relaxed);
+    tbhits_published_.store(0, std::memory_order_relaxed);
+    // No opinion until an iteration completes (the line itself need not be
+    // cleared: its length says how much of it counts).
+    opinion_.move        = MOVE_NONE;
+    opinion_.score       = 0;
+    opinion_.depth       = 0;
+    opinion_.lower_bound = false;
+    opinion_.pv_length   = 0;
+    last_output_ms_    = 0;
+    last_heartbeat_ms_ = 0;
+    current_depth_     = 0;
+    root_move_count_   = 0;
+    prev_best_move_    = MOVE_NONE;
+    stable_iters_             = 0;
+    easy_cumulative_          = 1.0;
+    mate_reduction_applied_   = false;
+
+    // Clear the killer and countermove tables: entries from a previous
+    // position are irrelevant and can mislead move ordering for the new
+    // position. countermoves_ is filled with zeros, which corresponds to
+    // MOVE_NONE (no countermove known yet). The butterfly history is only
+    // halved: what the game's earlier searches learned still helps order
+    // this one, at half its weight (see history_ in search.h). The division
+    // truncates toward zero, so an entry of +1 or -1 becomes 0. Each worker
+    // halves its own: a helper's tables are as much its own as the main
+    // thread's are.
+    std::memset(killers_,      0, sizeof(killers_));
+    for (auto& side : history_)
+        for (auto& row : side)
+            for (int& entry : row)
+                entry /= 2;
+    std::memset(countermoves_, 0, sizeof(countermoves_));
+    // conthist_ and the correction tables are deliberately NOT reset here:
+    // their signal persists across searches within a game, and they are
+    // cleared per game in new_game().
+}
+
+// root_best_move_ must start as MOVE_NONE so we can detect whether negamax()
+// reached the move loop at the root or returned via TT hit. root_first_ and
+// root_raised_ start empty: they are what this iteration proves (search.h).
+// pv_length_ must be zeroed so stale PV lines from the previous iteration do
+// not bleed into the new one at any ply.
+void SearchWorker::begin_iteration(int depth) {
+    stats_.seldepth = depth;
+    root_best_move_ = MOVE_NONE;
+    root_first_     = MOVE_NONE;
+    root_raised_    = MOVE_NONE;
+    current_depth_  = depth;
+    std::memset(pv_length_, 0, sizeof(pv_length_));
+}
+
+// The root's line is the iteration's when it begins with the move: the
+// usual case. When it does not -- the move kept from an earlier iteration
+// because this one's was not legal, say -- the move alone stands for it.
+void SearchWorker::record_iteration(Move move, Score score, int depth) {
+    opinion_.move        = move;
+    opinion_.score       = score;
+    opinion_.depth       = depth;
+    opinion_.lower_bound = false;
+    if (pv_length_[0] > 0 && pv_table_[0][0] == move) {
+        std::copy(pv_table_[0], pv_table_[0] + pv_length_[0], opinion_.pv);
+        opinion_.pv_length = pv_length_[0];
+    } else {
+        opinion_.pv[0]     = move;
+        opinion_.pv_length = 1;
+    }
+}
+
+// The move an interrupted iteration proved better than the last completed
+// one's (root_raised_, at the iteration's depth, current_depth_): its score
+// there is a lower bound, and its line the copy taken when it beat alpha.
+void SearchWorker::record_interrupted(Move move) {
+    opinion_.move        = move;
+    opinion_.score       = root_raised_score_;
+    opinion_.depth       = current_depth_;
+    opinion_.lower_bound = true;
+    std::copy(root_raised_pv_, root_raised_pv_ + root_raised_pv_length_, opinion_.pv);
+    opinion_.pv_length   = root_raised_pv_length_;
+}
+
+// Aspiration windows: search with a narrow window around the previous
+// iteration's score. Saves nodes when the true score is close to the
+// expected value. On failure, widen the window on the failing side and
+// re-search. Only applied at depth >= 4 -- below that scores are too
+// unstable to narrow around. Each thread runs its own: a helper's window
+// follows the helper's own scores.
+Score SearchWorker::aspiration_search(Board& board, int depth, Score previous,
+                                      int& fail_highs) {
+    if (depth < 4 || is_decisive_score(previous)) {
+        // Full window for early depths, or when the previous score was
+        // decisive -- a mate or a tablebase result, a proof rather than an
+        // estimate. Scores that near the ends of the range would make the
+        // window wrap around or sit entirely outside the valid range,
+        // causing unnecessary re-searches or pathological behavior. A previous
+        // score of 0 gets the window like any other: by depth 4 there is
+        // always a previous score, and 0 -- a balanced or drawn position
+        // -- is a common one, which used to cost every later iteration
+        // the full window.
+        return negamax(board, -SCORE_INFINITE, SCORE_INFINITE, depth, 0);
+    }
+
+    // Start with a narrow window centered on the previous score.
+    Score alpha_asp = previous - ASP_WINDOW;
+    Score beta_asp  = previous + ASP_WINDOW;
+    Score delta     = ASP_WINDOW;
+
+    while (true) {
+        const Score score = negamax(board, alpha_asp, beta_asp, depth, 0);
+
+        // Abort propagation: if the search was aborted, exit immediately.
+        if (abort_search_)
+            return score;
+
+        if (score <= alpha_asp) {
+            // Fail-low: score is below our window. Widen on the low side only.
+            // Do NOT modify beta_asp -- squeezing the upper bound risks an
+            // artificial fail-high on re-search (yo-yo effect) when TT and
+            // LMR interactions cause the score to rebound above the narrowed
+            // ceiling. Standard: only ever widen in the failing direction.
+            // The new bound is the score less delta; the next widening
+            // doubles it. The log line shows both: the delta applied
+            // here and the next one.
+            int old_alpha = alpha_asp;
+            const Score applied = delta;
+            alpha_asp = std::max(score - delta, -SCORE_INFINITE);
+            delta    *= 2;
+
+            // What the iteration proved at the root does not survive
+            // a fail-low (root_first_ and root_raised_, search.h): the
+            // search again may start from another move, the one the
+            // failed search scored highest, and a move that beats
+            // its lowered alpha is not shown better than the last
+            // iteration's best, which only failed below the old one.
+            root_first_  = MOVE_NONE;
+            root_raised_ = MOVE_NONE;
+
+            // The log line, the main thread's alone: the helpers print
+            // nothing. The elapsed time is formatted as h:mm:ss,ms. This
+            // compact inline block (pure integer arithmetic, no
+            // allocation) recurs in several info-string sites; it mirrors
+            // format_time() in timeman.cpp, which is static there and not
+            // visible across translation units.
+            if (index_ == 0) {
+                char t_now[32];
+                { int64_t ms=TM.elapsed_ms(); int64_t s=(ms/1000)%60,m=(ms/60000)%60,h=ms/3600000,ms3=ms%1000;
+                  std::snprintf(t_now,sizeof(t_now),"%lld:%02lld:%02lld,%03lld",(long long)h,(long long)m,(long long)s,(long long)ms3); }
+                std::cout << "info string AW: fail-low"
+                          << " depth " << depth
+                          << " score " << (score > 0 ? "+" : "") << score << "cp"
+                          << " -- window [" << old_alpha << ", " << beta_asp << "]"
+                          << " -> [" << alpha_asp << ", " << beta_asp << "]"
+                          << " delta " << applied << " (next " << delta << ")"
+                          << " [" << t_now << "]\n" << std::flush;
+            }
+        } else if (score >= beta_asp) {
+            // Fail-high: score is above our window. Widen on the high
+            // side only: the score plus delta, which then doubles, as
+            // on a fail-low.
+            int old_beta = beta_asp;
+            const Score applied = delta;
+            beta_asp = std::min(score + delta, SCORE_INFINITE);
+            delta   *= 2;
+            fail_highs++;
+
+            if (index_ == 0) {
+                char t_now[32];
+                { int64_t ms=TM.elapsed_ms(); int64_t s=(ms/1000)%60,m=(ms/60000)%60,h=ms/3600000,ms3=ms%1000;
+                  std::snprintf(t_now,sizeof(t_now),"%lld:%02lld:%02lld,%03lld",(long long)h,(long long)m,(long long)s,(long long)ms3); }
+                std::cout << "info string AW: fail-high"
+                          << " depth " << depth
+                          << " score " << (score > 0 ? "+" : "") << score << "cp"
+                          << " -- window [" << alpha_asp << ", " << old_beta << "]"
+                          << " -> [" << alpha_asp << ", " << beta_asp << "]"
+                          << " delta " << applied << " (next " << delta << ")"
+                          << " [" << t_now << "]\n" << std::flush;
+            }
+        } else {
+            // Score is inside the window -- search is complete for this depth.
+            return score;
+        }
+    }
+}
+
+// Out of line ([[gnu::noinline]]): it runs once every 2048 nodes, and
+// inlined into negamax() and quiescence() it would only grow their code and
+// their stack frames, which every ply of a line pays for. The published
+// counts, the nodes and the tablebase hits, are relaxed stores -- plain
+// moves on x86-64 -- of the counters the search increments as plain
+// integers. The main thread keeps its old question, the time manager's
+// (TM.should_stop()), and adds the node limit shared with the helpers; a
+// helper asks only whether the main thread has told it to stop, and never
+// reads the time manager, whose limits the main thread writes during the
+// search (extend_time() can raise the hard limit).
+[[gnu::noinline]] bool SearchWorker::poll_stop() {
+    const uint64_t nodes = stats_.nodes + stats_.qnodes;
+    nodes_published_.store(nodes, std::memory_order_relaxed);
+    tbhits_published_.store(stats_.tbhits, std::memory_order_relaxed);
+
+    if (index_ != 0)
+        return pool_.helpers_stop_.load(std::memory_order_relaxed);
+
+    return TM.should_stop()
+        || (shared_node_limit_ && nodes + pool_.helper_nodes() >= shared_node_limit_);
+}
+
+uint64_t SearchWorker::search_nodes() const {
+    const uint64_t own = stats_.nodes + stats_.qnodes;
+    return index_ == 0 ? own + pool_.helper_nodes() : own;
+}
+
+uint64_t SearchWorker::search_tbhits() const {
+    return index_ == 0 ? stats_.tbhits + pool_.helper_tbhits() : stats_.tbhits;
+}
+
+// =============================================================================
+// THE HELPERS' SEARCH
+// =============================================================================
+// Lazy SMP: every helper runs the main thread's iterative deepening on its
+// own copy of the root, with its own aspiration windows, histories and
+// killers, sharing only the transposition table. Nothing tells a helper
+// which part of the tree to search. The threads start together and drift
+// apart on their own -- the timing of each decides what it finds in the
+// table, and what it finds reorders its moves -- and every result each one
+// stores is there for the others to use: the main thread's iterations
+// complete sooner on what the helpers have already searched. The move is
+// the one the threads vote for when the search ends (Search::vote()), the
+// time and the output the main thread's (go()).
+//
+// A helper has no limit of its own -- no clock, no depth, no node limit --
+// and no output: it searches until the main thread's signal (poll_stop(),
+// and the test at each iteration's start, which spares it starting another
+// iteration once told to stop). Its result is its opinion (opinion_), which
+// votes for the move when the search ends (Search::vote()); it publishes
+// the exact counts, nodes and tablebase hits, before it returns, for the
+// totals the main thread prints after stop_helpers(). The forced-move and
+// mate-in-1 shortcuts and the "go infinite" rules are the main thread's;
+// the reuse of an interrupted iteration's move is every thread's, for its
+// opinion.
+void SearchWorker::help(Board& board) {
+    reset_search_state();
+    node_limit_        = 0;
+    shared_node_limit_ = 0;
+
+    Score last_score = 0;
+    for (int depth = 1; depth <= MAX_PLY - 1; depth++) {
+        if (pool_.helpers_stop_.load(std::memory_order_relaxed))
+            break;
+
+        begin_iteration(depth);
+
+        int fail_highs = 0;  // Counted by aspiration_search(); a helper has no use for it
+        const Score score = aspiration_search(board, depth, last_score, fail_highs);
+        if (abort_search_) {
+            // What the interrupted iteration proved, as go() keeps it: a
+            // root move that beat the last completed iteration's best after
+            // that move was searched first (root_first_, root_raised_).
+            if (depth > 1 && root_raised_ != MOVE_NONE
+                && root_first_ == opinion_.move && root_raised_ != opinion_.move
+                && board.is_legal(root_raised_))
+                record_interrupted(root_raised_);
+            break;
+        }
+        last_score = score;
+
+        // The completed iteration's move, for the vote: as in go(), only a
+        // legal one (MOVE_NONE when the position has none).
+        const Move move = root_best_move_;
+        if (move != MOVE_NONE && board.is_legal(move))
+            record_iteration(move, score, depth);
+    }
+
+    nodes_published_.store(stats_.nodes + stats_.qnodes, std::memory_order_relaxed);
+    tbhits_published_.store(stats_.tbhits, std::memory_order_relaxed);
+}
+
+#ifdef FACON_DEBUG
+// =============================================================================
+// SEARCH PROFILE REPORT (FACON_DEBUG builds only)
+// =============================================================================
+// add() sums two profiles counter by counter. print() writes the report that
+// "bench" and the "profile" command show (uci.cpp): each count with the share
+// or average that makes it comparable across versions, whose trees differ in
+// size. Each share names its whole -- all nodes, the expanded nodes, the
+// moves searched, the tries -- on its own line.
+
+// tt_store() counts a store at TT_STORE_EMPTY plus the outcome's rank in
+// TTStore (tt.h): the two lists must stay in the same order.
+static_assert(SearchProfile::TT_STORE_EMPTY     + int(TTStore::EMPTY)
+                  == SearchProfile::TT_STORE_EMPTY
+           && SearchProfile::TT_STORE_EMPTY     + int(TTStore::SAME_REPLACED)
+                  == SearchProfile::TT_STORE_SAME
+           && SearchProfile::TT_STORE_EMPTY     + int(TTStore::SAME_KEPT)
+                  == SearchProfile::TT_STORE_SAME_KEPT
+           && SearchProfile::TT_STORE_EMPTY     + int(TTStore::OLDER_SEARCH)
+                  == SearchProfile::TT_STORE_OLDER
+           && SearchProfile::TT_STORE_EMPTY     + int(TTStore::THIS_SEARCH)
+                  == SearchProfile::TT_STORE_CURRENT,
+              "the profile's TT store counters must follow TTStore");
+
+void SearchProfile::add(const SearchProfile& other) {
+    for (int i = 0; i < COUNTERS; i++)
+        count[i] += other.count[i];
+}
+
+void SearchProfile::print(std::ostream& out) const {
+    // The label column: the longest label ("later moves at PV nodes") is 23
+    // characters, so 26 leaves a gap before the values.
+    constexpr int LABEL_W = 26;
+    // Decimals: one for the shares that move by whole points from one
+    // version to the next; two for the ones that sit near or below 1%
+    // (re-searches, the PV share) and for the averages (plies, moves, the
+    // place of the cutting move), where one decimal would hide the change.
+    constexpr int COARSE = 1;
+    constexpr int FINE   = 2;
+
+    // part as a percentage of whole, and the average sum / n -- both 0 when
+    // the whole is empty, so a profile without searches prints zeros.
+    auto pct = [](uint64_t part, uint64_t whole) {
+        return whole ? 100.0 * double(part) / double(whole) : 0.0;
+    };
+    auto avg = [](uint64_t sum, uint64_t n) {
+        return n ? double(sum) / double(n) : 0.0;
+    };
+    // A number with a fixed count of decimals, as text.
+    auto num = [](double value, int decimals) {
+        std::ostringstream t;
+        t << std::fixed << std::setprecision(decimals) << value;
+        return t.str();
+    };
+
+    const uint64_t* c        = count;
+    const uint64_t  nodes    = c[NODES] + c[QNODES];
+    const uint64_t  expanded = c[PV_NODES] + c[NONPV_NODES];
+    const uint64_t  pruned   = c[RFP_CUTS] + c[RAZOR_CUTS]
+                             + c[NMP_CUTS] + c[PROBCUT_CUTS];
+
+    // The report is built in a string stream and written in one piece, so
+    // the caller's stream keeps its formatting flags.
+    std::ostringstream s;
+    // One line of the report: indented, the label padded to LABEL_W, then
+    // whatever the caller streams after it.
+    auto line = [&s](const char* label) -> std::ostringstream& {
+        s << "  " << std::left << std::setw(LABEL_W) << label << std::right;
+        return s;
+    };
+
+    s << "Search profile\n";
+    line("nodes") << nodes << " = main search " << c[NODES]
+                  << " + quiescence " << c[QNODES]
+                  << " (" << num(pct(c[QNODES], nodes), COARSE) << "%)\n";
+
+    s << "Main search\n";
+    line("in check, extended") << c[IN_CHECK] << "\n";
+    line("draws") << c[DRAWS] << " (repetition, 50-move rule)\n";
+    line("depth 0, to quiescence") << c[TO_QUIESCENCE] << "\n";
+    line("TT hits") << c[TT_HITS]
+                    << " (" << num(pct(c[TT_HITS], c[NODES]), COARSE)
+                    << "% of main-search nodes), cutoffs " << c[TT_CUTOFFS]
+                    << " (" << num(pct(c[TT_CUTOFFS], c[NODES]), COARSE) << "%)\n";
+    // The stores written, by what they replaced; a store that kept the same
+    // position's deeper entry wrote nothing and is counted apart.
+    const uint64_t written = c[TT_STORE_EMPTY] + c[TT_STORE_SAME]
+                           + c[TT_STORE_OLDER] + c[TT_STORE_CURRENT];
+    line("TT stores") << written << ", by both searches: into an empty entry "
+                      << num(pct(c[TT_STORE_EMPTY], written), COARSE)
+                      << "%, the same position "
+                      << num(pct(c[TT_STORE_SAME], written), COARSE)
+                      << "%, an earlier search's "
+                      << num(pct(c[TT_STORE_OLDER], written), COARSE)
+                      << "%, this search's "
+                      << num(pct(c[TT_STORE_CURRENT], written), COARSE) << "%\n";
+    line("  not stored") << c[TT_STORE_SAME_KEPT]
+                         << " (the same position, deeper, kept)\n";
+    line("expanded") << expanded << ": PV " << c[PV_NODES]
+                     << " (" << num(pct(c[PV_NODES], expanded), FINE)
+                     << "%), non-PV " << c[NONPV_NODES]
+                     << "; IIR at " << c[IIR] << "\n";
+
+    s << "Whole nodes pruned (share of expanded nodes)\n";
+    line("reverse futility") << c[RFP_CUTS]
+                             << " (" << num(pct(c[RFP_CUTS], expanded), COARSE)
+                             << "%)\n";
+    line("razoring") << c[RAZOR_CUTS]
+                     << " (" << num(pct(c[RAZOR_CUTS], expanded), COARSE) << "%), "
+                     << num(pct(c[RAZOR_CUTS], c[RAZOR_TRIES]), COARSE) << "% of "
+                     << c[RAZOR_TRIES] << " tries\n";
+    line("null move") << c[NMP_CUTS]
+                      << " (" << num(pct(c[NMP_CUTS], expanded), COARSE) << "%), "
+                      << num(pct(c[NMP_CUTS], c[NMP_TRIES]), COARSE) << "% of "
+                      << c[NMP_TRIES] << " tries, reduced "
+                      << num(avg(c[NMP_PLIES], c[NMP_TRIES]), FINE)
+                      << " plies on average\n";
+    line("ProbCut") << c[PROBCUT_CUTS]
+                    << " (" << num(pct(c[PROBCUT_CUTS], expanded), COARSE) << "%), "
+                    << num(pct(c[PROBCUT_CUTS], c[PROBCUT_TRIES]), COARSE) << "% of "
+                    << c[PROBCUT_TRIES] << " tries\n";
+
+    s << "Moves\n";
+    line("searched") << c[MOVES_SEARCHED] << "\n";
+    line("LMR") << c[LMR_REDUCED] << " reduced ("
+                << num(pct(c[LMR_REDUCED], c[MOVES_SEARCHED]), COARSE)
+                << "% of the moves searched), "
+                << num(avg(c[LMR_PLIES], c[LMR_REDUCED]), FINE)
+                << " plies on average\n";
+    line("LMR re-searches")
+        << c[LMR_RESEARCHES]
+        << " (" << num(pct(c[LMR_RESEARCHES], c[LMR_REDUCED]), FINE)
+        << "% of the reduced), " << c[LMR_RESEARCHES_PV] << " at PV nodes; "
+        << c[LMR_DEEPER] << " one ply deeper, " << c[LMR_SHALLOWER]
+        << " one ply shallower (" << c[LMR_NOT_RESEARCHED]
+        << " of them not searched again)\n";
+    line("later moves at PV nodes")
+        << c[PVS_SCOUTS] << " searched with a zero window, not reduced; "
+        << c[PVS_RESEARCHES] << " again with the open window, "
+        << c[PVS_RESEARCH_LOWS] << " of them back at or below alpha\n";
+    line("late move pruning") << "at " << c[LMP_NODES] << " nodes\n";
+    line("futility pruning") << "at " << c[FUTILITY_NODES] << " nodes, "
+                             << c[FUTILITY_NODES_PV] << " of them PV nodes\n";
+    line("singular extensions")
+        << c[SINGULAR_EXTENSIONS] << ", "
+        << num(pct(c[SINGULAR_EXTENSIONS], c[SINGULAR_TRIES]), COARSE)
+        << "% of " << c[SINGULAR_TRIES] << " verifications\n";
+
+    s << "How expanded nodes end (share of expanded nodes)\n";
+    line("pruned, as above") << pruned
+                             << " (" << num(pct(pruned, expanded), COARSE) << "%)\n";
+    line("cutoff") << c[CUTOFFS]
+                   << " (" << num(pct(c[CUTOFFS], expanded), COARSE) << "%), "
+                   << c[CUTOFFS_PV] << " at PV nodes\n";
+    line("fail-low") << c[FAIL_LOWS]
+                     << " (" << num(pct(c[FAIL_LOWS], expanded), COARSE) << "%), "
+                     << c[FAIL_LOWS_PV] << " at PV nodes, "
+                     << num(avg(c[FAIL_LOW_MOVES], c[FAIL_LOWS]), FINE)
+                     << " moves searched on average\n";
+    line("exact") << c[EXACTS]
+                  << " (" << num(pct(c[EXACTS], expanded), COARSE)
+                  << "%), PV nodes only\n";
+    line("no legal move") << c[NO_LEGAL_MOVE] << "\n";
+
+    s << "Cutoffs (share of cutoffs)\n";
+    line("by the first move")
+        << num(pct(c[CUTOFF_AT_1], c[CUTOFFS]), COARSE) << "%, average place "
+        << num(avg(c[CUTOFF_PLACE_SUM], c[CUTOFFS]), FINE) << "\n";
+    line("by place");
+    for (int i = 0; i < CUTOFF_BUCKETS; i++) {
+        // "8+" for the last place, which also counts every later one.
+        s << (i > 0 ? "  " : "") << (i + 1) << (i == CUTOFF_BUCKETS - 1 ? "+" : "")
+          << ": " << num(pct(c[CUTOFF_AT_1 + i], c[CUTOFFS]), COARSE) << "%";
+    }
+    s << "\n";
+    // The share of the cutoffs one kind of move made.
+    auto kind = [&](int counter) { return num(pct(c[counter], c[CUTOFFS]), COARSE); };
+    line("by kind") << "TT move " << kind(CUTOFF_BY_TT)
+                    << "%, capture " << kind(CUTOFF_BY_CAPTURE)
+                    << "%, killer " << kind(CUTOFF_BY_KILLER)
+                    << "%, countermove " << kind(CUTOFF_BY_COUNTER)
+                    << "%, other quiet " << kind(CUTOFF_BY_QUIET) << "%\n";
+
+    s << "Quiescence\n";
+    line("in check") << c[Q_IN_CHECK]
+                     << " (" << num(pct(c[Q_IN_CHECK], c[QNODES]), COARSE)
+                     << "% of quiescence nodes)\n";
+    line("stand pat cutoffs")
+        << c[Q_STAND_PAT_CUTS]
+        << " (" << num(pct(c[Q_STAND_PAT_CUTS], c[QNODES]), COARSE) << "%)\n";
+    line("moves searched") << c[Q_MOVES] << "\n";
+    line("cutoffs by a move") << c[Q_CUTOFFS] << "\n";
+    line("TT hits") << c[Q_TT_HITS]
+                    << " (" << num(pct(c[Q_TT_HITS], c[QNODES]), COARSE)
+                    << "% of quiescence nodes), cutoffs " << c[Q_TT_CUTOFFS]
+                    << " (" << num(pct(c[Q_TT_CUTOFFS], c[QNODES]), COARSE)
+                    << "%)\n";
+    line("TT stores") << c[Q_TT_STORES] << "\n";
+
+    out << s.str();
+}
+
+// =============================================================================
+// PRUNING LOG (FACON_DEBUG builds only)
+// =============================================================================
+// note() keeps each kind's sample (PruneLog in search.h): the first SAMPLES
+// decisions outright, then the n-th one in place of a random record with
+// probability SAMPLES / n, which keeps every decision so far in the sample
+// with that same probability. The random numbers come from xorshift64 (shifts
+// 13, 7, 17), one generator for the whole log; get_fen() runs only for a
+// decision that is kept.
+
+void PruneLog::note(Kind kind, const Board& board, int ply, int depth,
+                    Score alpha, Score beta) {
+    const uint64_t n = ++seen[kind];
+    std::vector<Record>& sample = records[kind];
+    if (sample.size() < size_t(SAMPLES)) {
+        sample.push_back({board.get_fen(), ply, depth, alpha, beta});
+        return;
+    }
+    rng_ ^= rng_ << 13;
+    rng_ ^= rng_ >> 7;
+    rng_ ^= rng_ << 17;
+    const uint64_t slot = rng_ % n;
+    if (slot < uint64_t(SAMPLES))
+        sample[slot] = {board.get_fen(), ply, depth, alpha, beta};
+}
+
+const char* PruneLog::name(int kind) {
+    // The profile report's names for the same prunings, then the reduction
+    // kinds, in Kind's order.
+    static const char* const NAMES[KINDS] = {
+        "reverse futility", "razoring", "null move", "ProbCut",
+        "late move pruning", "futility pruning",
+        "LMR at PV nodes", "LMR killer, countermove", "LMR gives check",
+        "LMR good history", "LMR bad history",
+        "LMR cut, not improving", "LMR cut, improving",
+        "LMR all, not improving", "LMR all, improving"
+    };
+    return NAMES[kind];
+}
+
+PruneLog::Kind SearchWorker::reduction_kind(bool pv_node,
+                                            bool killer_or_counter,
+                                            bool gives_check, int history,
+                                            bool cut_node, bool improving) {
+    if (pv_node)                             return PruneLog::LMR_PV;
+    if (killer_or_counter)                   return PruneLog::LMR_KILLER;
+    if (gives_check)                         return PruneLog::LMR_CHECK;
+    // The history adjustment acts from LMR_HISTORY_DIVISOR on, either way.
+    if (history >=  LMR_HISTORY_DIVISOR)     return PruneLog::LMR_GOOD_HISTORY;
+    if (history <= -LMR_HISTORY_DIVISOR)     return PruneLog::LMR_BAD_HISTORY;
+    if (cut_node)
+        return improving ? PruneLog::LMR_CUT_IMPROVING
+                         : PruneLog::LMR_CUT_NOT_IMPROVING;
+    return improving ? PruneLog::LMR_ALL_IMPROVING
+                     : PruneLog::LMR_ALL_NOT_IMPROVING;
+}
+
+// A move futility pruning skips is made and legal already. One late move
+// pruning skips was never made: it is made here, recorded unless it leaves
+// its own king in check -- an illegal move is no decision, and the search
+// would have skipped it anyway -- and unmade, which leaves the board as it
+// found it.
+void SearchWorker::log_skipped_move(PruneLog::Kind kind, Board& board,
+                                    Move m, bool made, int ply, int depth,
+                                    Score alpha, Score beta) {
+    if (made) {
+        prune_log_.note(kind, board, ply + 1, depth - 1, alpha, beta);
+        return;
+    }
+    board.make_move(m);
+    // After make_move, the side that moved is ~side_to_move.
+    if (!board.is_attacked(board.king_square(~board.side_to_move),
+                           board.side_to_move))
+        prune_log_.note(kind, board, ply + 1, depth - 1, alpha, beta);
+    board.unmake_move(m);
+}
+
+// The per-search state reset as go() resets it (reset_search_state(): the
+// node counters, the abort flag, the move-ordering tables -- the evasions
+// are ordered by the history, halved here as go() halves it), the node
+// limit of a thread searching alone, the TT's generation and the clock --
+// then one quiescence search from ply 0 with the full window, whose value
+// is exact. It runs on the calling thread, the main thread's worker alone.
+Score SearchWorker::quiescence_value(Board& board) {
+    reset_search_state();
+    node_limit_        = TM.node_limit;
+    shared_node_limit_ = 0;
+    TT.new_search();
+    TM.start(board.side_to_move);
+    return quiescence(board, -SCORE_INFINITE, SCORE_INFINITE, 0);
+}
+#endif

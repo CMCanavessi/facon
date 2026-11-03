@@ -1,5 +1,6 @@
 // =============================================================================
-// bitboard.h — Bitboard definitions, utilities, and attack table declarations
+// Last modified: 2026-10-09 08:12
+// bitboard.h -- Bitboard definitions, utilities, and attack table declarations
 //
 // A bitboard is a 64-bit integer (uint64_t) where each bit corresponds to one
 // square on the chess board. Bit 0 = a1, bit 63 = h8.
@@ -9,6 +10,14 @@
 //   - Pre-computed attack tables for all piece types
 //   - Magic bitboard structures for sliding pieces (bishop, rook)
 //   - The init_bitboards() function that must be called at startup
+//
+// Facon 1.8 -- Cabo
+//   - Comment corrections. between_bb and line_bb were described as used
+//     for pin detection, which nothing in the engine does: between_bb
+//     serves the evasion mask and the search for discovered checks, line_bb
+//     the discovered-check test of gives_check() (movegen.h). Non-ASCII
+//     punctuation in comments replaced with ASCII, and the timestamp line
+//     added.
 // =============================================================================
 
 #pragma once
@@ -75,7 +84,7 @@ inline void toggle_bit(Bitboard& bb, Square s) {
 
 // Count the number of set bits (number of pieces in the bitboard).
 // __builtin_popcountll is a GCC/Clang intrinsic that uses the CPU's POPCNT
-// instruction — much faster than a manual loop.
+// instruction -- much faster than a manual loop.
 inline int popcount(Bitboard bb) {
     return __builtin_popcountll(bb);
 }
@@ -143,26 +152,29 @@ extern Bitboard pawn_attacks[2][64];  // [color][square]
 extern Bitboard knight_attacks[64];   // [square]
 extern Bitboard king_attacks[64];     // [square]
 
-// Sliding pieces: attacks depend on occupancy — use magic bitboards
+// Sliding pieces: attacks depend on occupancy -- use magic bitboards
 extern Magic bishop_magics[64];       // Magic entry for each square (bishop)
 extern Magic rook_magics[64];         // Magic entry for each square (rook)
 
-// Flat attack tables — Magic::attacks points into these arrays
+// Flat attack tables -- Magic::attacks points into these arrays
 extern Bitboard bishop_attack_table[0x1480];  // Total entries for all squares
 extern Bitboard rook_attack_table[0x19000];
 
 // Between-squares table: all squares STRICTLY between s1 and s2 on a ray.
 // between_bb[s1][s2] is empty if s1 and s2 are not on the same ray.
-// Used for check blocking and pin detection.
+// Used for the squares where a check can be blocked (the evasion mask) and
+// for the pieces that stand alone between a slider and a king (the
+// discovered checks), both in movegen.cpp.
 extern Bitboard between_bb[64][64];
 
 // Line table: all squares on the full ray through s1 and s2 (including both).
 // line_bb[s1][s2] is empty if s1 and s2 are not on the same ray.
-// Used for pin detection.
+// Used by gives_check() (movegen.h): a piece uncovers a check only by
+// leaving the line through its square and the king's.
 extern Bitboard line_bb[64][64];
 
 // =============================================================================
-// ATTACK GETTERS (inline for speed — no function call overhead)
+// ATTACK GETTERS (inline for speed -- no function call overhead)
 // =============================================================================
 
 // Pawn attacks from a single square for the given color
@@ -170,7 +182,7 @@ inline Bitboard pawn_attack(Color c, Square s) {
     return pawn_attacks[c][s];
 }
 
-// Pawn attacks from a BITBOARD of pawns — computes all attacks in one step
+// Pawn attacks from a BITBOARD of pawns -- computes all attacks in one step
 inline Bitboard pawn_attacks_bb(Color c, Bitboard pawns) {
     if (c == WHITE)
         return shift_north_east(pawns) | shift_north_west(pawns);

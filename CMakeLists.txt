@@ -1,5 +1,5 @@
 # =============================================================================
-# Last modified: 2026-09-18 22:32
+# Last modified: 2026-10-28 23:55
 # CMakeLists.txt -- Build system for the Facon chess engine
 #
 # Facon 1.0 -- Oxido
@@ -52,6 +52,36 @@
 # Facon 1.7 -- Filo
 #   - Version bumped to 1.7 for the development cycle.
 #
+# Facon 1.8 -- Cabo
+#   - Version bumped to 1.8 for the development cycle.
+#   - FACON_SANITIZER cache option selects the Debug-build sanitizers:
+#     address (ASan + UBSan; the default, and the previous fixed behavior),
+#     thread (ThreadSanitizer, which cannot be combined with ASan) or none.
+#   - src/movepick.cpp added to SOURCES: the move pickers, which hand the
+#     search its moves one at a time in order of promise.
+#   - FACON_DEBUG compiles in the search profile, which replaces the
+#     diagnostic counters of 1.4 and their "info string ST:" line; the
+#     option's description, its configure message and the build summary
+#     (now "Profile") say so. A quick-start entry shows the build.
+#   - FACON_DEBUG also compiles in the pruning log and the "precision"
+#     command that verifies it; the option's description, the comment
+#     above it and its configure message say so.
+#   - The comment on FACON_DEBUG says the pruning log keeps the reduction
+#     decisions too.
+#   - The engine links Threads::Threads: the search runs on a pool of
+#     threads (std::thread, std::mutex, std::condition_variable), and before
+#     glibc 2.34 the thread functions live in a library of their own
+#     (libpthread) that a link without -pthread does not find. On Windows the
+#     static winpthread link stays as it was.
+#   - src/syzygy.cpp added to SOURCES, the engine's side of the Syzygy
+#     tablebases, and with it src/pyrrhic/tbprobe.c, from Pyrrhic, the
+#     library that reads them, compiled as C++ (LANGUAGE CXX) with the
+#     engine's flags; policy CMP0119 has the compiler told so (-x c++).
+#     In the ASan + UBSan builds that file goes without UBSan's alignment
+#     check: Pyrrhic reads the tables with unaligned loads.
+#   - Codename "Cabo" for the release (FACON_CODENAME): the binary is
+#     facon-1.8, and its version string "1.8 - Cabo".
+#
 # QUICK START
 # -----------
 # Linux (portable binary):
@@ -74,9 +104,29 @@
 #   cmake .. -DCMAKE_TOOLCHAIN_FILE=../cmake/windows-cross.cmake \
 #            -DCMAKE_BUILD_TYPE=Release
 #   make -j$(nproc)
+#
+# Debug build with sanitizers (Linux; ASan + UBSan by default):
+#   mkdir build-debug && cd build-debug
+#   cmake .. -DCMAKE_BUILD_TYPE=Debug                          # ASan + UBSan
+#   cmake .. -DCMAKE_BUILD_TYPE=Debug -DFACON_SANITIZER=thread # TSan instead
+#   make -j$(nproc)
+#
+# Search profile (Linux; optimized, with the profile compiled in):
+#   mkdir build-profile && cd build-profile
+#   cmake .. -DCMAKE_BUILD_TYPE=Release -DFACON_DEBUG=ON
+#   make -j$(nproc)
 # =============================================================================
 
 cmake_minimum_required(VERSION 3.16)
+
+# A source whose LANGUAGE property names another language than its extension
+# -- Pyrrhic's tbprobe.c, built as C++ (SOURCE FILES below) -- is compiled with
+# the compiler's flag for that language (-x c++), not left to the extension:
+# clang++ compiles a .c file as C++ only with a warning. Policy CMP0119, from
+# CMake 3.20; with an older CMake, g++ still compiles it as C++.
+if(POLICY CMP0119)
+    cmake_policy(SET CMP0119 NEW)
+endif()
 
 # =============================================================================
 # VERSION -- CHANGE THESE TWO LINES FOR EACH RELEASE
@@ -99,8 +149,8 @@ cmake_minimum_required(VERSION 3.16)
 # The rule below ("^dev") is what selects between the two formats, so no other
 # line needs editing when moving between development and release.
 
-project(facon VERSION 1.7 LANGUAGES CXX)
-set(FACON_CODENAME "Filo")
+project(facon VERSION 1.8 LANGUAGES CXX)
+set(FACON_CODENAME "Cabo")
 
 # =============================================================================
 # VERSION STRING CONSTRUCTION
@@ -131,11 +181,41 @@ configure_file(
 
 option(NATIVE      "Optimize for the current CPU (-march=native). Not distributable." OFF)
 option(LTO         "Enable Link Time Optimization. May slow down compilation."        ON)
-option(FACON_DEBUG "Enable diagnostic counters (LMR/NMP stats per iteration)."        OFF)
+option(FACON_DEBUG "Compile in the search profile and the pruning log."                OFF)
 
+# FACON_DEBUG compiles in the search profile (SearchProfile, search.h):
+# counters of what the search does, printed by "bench" after its results and
+# by the "profile" command; and the pruning log (PruneLog, search.h): a
+# sample of the search's pruning and reduction decisions, which the
+# "precision" command searches again. Both commands exist only in such a
+# build. The search visits the same tree with it -- the bench signature does
+# not change -- but the compiler arranges the search differently around the
+# counters, so the binary is not the release one: it stays OFF for every
+# build that plays or is measured for speed.
 if(FACON_DEBUG)
     add_compile_definitions(FACON_DEBUG)
-    message(STATUS "FACON_DEBUG: enabled (diagnostic counters active)")
+    message(STATUS "FACON_DEBUG: enabled (search profile, pruning log)")
+endif()
+
+# Sanitizers for Debug builds (Release builds are never instrumented).
+#   address -- AddressSanitizer + UndefinedBehaviorSanitizer: memory errors
+#              and undefined behavior. The default.
+#   thread  -- ThreadSanitizer: data races between the UCI thread and the
+#              search thread. Cannot be combined with ASan.
+#   none    -- plain Debug build.
+set(FACON_SANITIZER "address" CACHE STRING
+    "Sanitizers for Debug builds: address (ASan + UBSan), thread (TSan), none")
+set_property(CACHE FACON_SANITIZER PROPERTY STRINGS address thread none)
+if(FACON_SANITIZER STREQUAL "address")
+    set(FACON_SANITIZE_FLAGS "-fsanitize=address,undefined")
+elseif(FACON_SANITIZER STREQUAL "thread")
+    set(FACON_SANITIZE_FLAGS "-fsanitize=thread")
+elseif(FACON_SANITIZER STREQUAL "none")
+    set(FACON_SANITIZE_FLAGS "")
+else()
+    message(FATAL_ERROR
+        "FACON_SANITIZER must be address, thread or none "
+        "(got '${FACON_SANITIZER}').")
 endif()
 
 # =============================================================================
@@ -164,18 +244,43 @@ set(SOURCES
     src/bitboard.cpp
     src/board.cpp
     src/movegen.cpp
+    src/movepick.cpp
     src/eval.cpp
     src/tt.cpp
     src/timeman.cpp
     src/search.cpp
     src/uci.cpp
+    src/syzygy.cpp
+    src/pyrrhic/tbprobe.c
 )
+
+# Pyrrhic (src/pyrrhic/, a library by another author: PROJECT_RULES.md), which
+# reads the Syzygy tablebases, is C that also compiles as C++. It is built as
+# C++, with the engine's compiler and flags: the project needs no C compiler,
+# and the macros the library asks its host for can call the engine's inline
+# functions (src/pyrrhic/tbconfig.h). tbprobe.c is the library's only file to
+# compile; it includes the other (tbchess.c) itself.
+set_source_files_properties(src/pyrrhic/tbprobe.c PROPERTIES LANGUAGE CXX)
+
+# Pyrrhic reads the tables' data with unaligned loads (its read_le_u32() and
+# read_le_u16(), and casts of its own): x86-64 executes them, but C and C++
+# call them undefined, and UBSan's alignment check reports them. Off for that
+# file only, in the ASan + UBSan builds; Facon's own code keeps the check.
+if(FACON_SANITIZER STREQUAL "address")
+    set_source_files_properties(src/pyrrhic/tbprobe.c PROPERTIES
+        COMPILE_OPTIONS "$<$<CONFIG:Debug>:-fno-sanitize=alignment>")
+endif()
 
 add_executable(facon ${SOURCES})
 set_target_properties(facon PROPERTIES OUTPUT_NAME "${FACON_OUTPUT_NAME}")
 
 # Make the generated version.h visible to all source files.
 target_include_directories(facon PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+
+# The search's threads: Threads::Threads adds what the system needs for
+# std::thread and its mutexes and condition variables -- on Linux, -pthread.
+find_package(Threads REQUIRED)
+target_link_libraries(facon PRIVATE Threads::Threads)
 
 # =============================================================================
 # COMPILER FLAGS
@@ -218,11 +323,19 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(facon PRIVATE
         $<$<CONFIG:Debug>:-O0>
         $<$<CONFIG:Debug>:-g>
-        $<$<CONFIG:Debug>:-fsanitize=address,undefined>
     )
-    target_link_options(facon PRIVATE
-        $<$<CONFIG:Debug>:-fsanitize=address,undefined>
-    )
+    # Sanitizers selected by FACON_SANITIZER (see OPTIONS above).
+    if(FACON_SANITIZE_FLAGS)
+        target_compile_options(facon PRIVATE
+            $<$<CONFIG:Debug>:${FACON_SANITIZE_FLAGS}>
+        )
+        target_link_options(facon PRIVATE
+            $<$<CONFIG:Debug>:${FACON_SANITIZE_FLAGS}>
+        )
+        if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+            message(STATUS "Sanitizers     : ${FACON_SANITIZE_FLAGS}")
+        endif()
+    endif()
 
     # --- CPU target ---
     # POPCNT is a hard requirement: we use popcount() in every bitboard loop.
@@ -289,5 +402,5 @@ message(STATUS "Compiler   : ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSI
 message(STATUS "Platform   : ${CMAKE_SYSTEM_NAME}")
 message(STATUS "Native CPU : ${NATIVE}")
 message(STATUS "LTO        : ${LTO}")
-message(STATUS "Debug stats: ${FACON_DEBUG}")
+message(STATUS "Profile    : ${FACON_DEBUG}")
 message(STATUS "-------------------------------------------")
