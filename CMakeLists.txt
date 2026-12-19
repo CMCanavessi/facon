@@ -1,5 +1,5 @@
 # =============================================================================
-# Last modified: 2026-10-28 23:55
+# Last modified: 2026-12-12 11:11
 # CMakeLists.txt -- Build system for the Facon chess engine
 #
 # Facon 1.0 -- Oxido
@@ -82,6 +82,25 @@
 #   - Codename "Cabo" for the release (FACON_CODENAME): the binary is
 #     facon-1.8, and its version string "1.8 - Cabo".
 #
+# Facon 1.9 -- Vaina
+#   - Version bumped to 1.9 for the development cycle.
+#   - The Windows version resource takes the executable's name from
+#     FACON_OUTPUT_NAME as well (src/version.rc.in), so its OriginalFilename
+#     is the name of the file actually built; the comment at its
+#     configure_file() says so.
+#   - Comment corrections: the ThreadSanitizer entry names the search
+#     threads, several of them since the search runs on a pool; Pyrrhic is
+#     described by how it is kept -- apart from the engine's own code, under
+#     its own license.
+#   - src/kpk.cpp added to SOURCES: the king and pawn against king bitbase,
+#     which the evaluation reads.
+#   - FACON_TUNE option: the tune build, for SPSA tuning of the search's
+#     parameters (src/tune.h), which become UCI options there. Its binary
+#     and its version string end in "-tune". A quick-start entry shows the
+#     build, and the build summary reports the option.
+#   - Codename "Vaina" for the release (FACON_CODENAME): the binary is
+#     facon-1.9, and its version string "1.9 - Vaina".
+#
 # QUICK START
 # -----------
 # Linux (portable binary):
@@ -114,6 +133,11 @@
 # Search profile (Linux; optimized, with the profile compiled in):
 #   mkdir build-profile && cd build-profile
 #   cmake .. -DCMAKE_BUILD_TYPE=Release -DFACON_DEBUG=ON
+#   make -j$(nproc)
+#
+# Tune build (Linux; the search's parameters as UCI options, for SPSA):
+#   mkdir build-tune && cd build-tune
+#   cmake .. -DCMAKE_BUILD_TYPE=Release -DFACON_TUNE=ON
 #   make -j$(nproc)
 # =============================================================================
 
@@ -149,8 +173,8 @@ endif()
 # The rule below ("^dev") is what selects between the two formats, so no other
 # line needs editing when moving between development and release.
 
-project(facon VERSION 1.8 LANGUAGES CXX)
-set(FACON_CODENAME "Cabo")
+project(facon VERSION 1.9 LANGUAGES CXX)
+set(FACON_CODENAME "Vaina")
 
 # =============================================================================
 # VERSION STRING CONSTRUCTION
@@ -162,6 +186,16 @@ if(FACON_CODENAME MATCHES "^dev")
 else()
     set(FACON_VERSION_STRING "${PROJECT_VERSION} - ${FACON_CODENAME}")
     set(FACON_OUTPUT_NAME    "facon-${PROJECT_VERSION}")
+endif()
+
+# The tune build (FACON_TUNE, among the options below, given on the command
+# line as -DFACON_TUNE=ON) ends both in "-tune": it plays with the search's
+# parameters its options set, for SPSA tuning only, and must not be taken
+# for the engine. Read here, before the option is declared, because
+# version.h is generated just below.
+if(FACON_TUNE)
+    string(APPEND FACON_VERSION_STRING "-tune")
+    string(APPEND FACON_OUTPUT_NAME    "-tune")
 endif()
 
 message(STATUS "Version string : ${FACON_VERSION_STRING}")
@@ -182,6 +216,7 @@ configure_file(
 option(NATIVE      "Optimize for the current CPU (-march=native). Not distributable." OFF)
 option(LTO         "Enable Link Time Optimization. May slow down compilation."        ON)
 option(FACON_DEBUG "Compile in the search profile and the pruning log."                OFF)
+option(FACON_TUNE  "Make the search's parameters UCI options, for SPSA." OFF)
 
 # FACON_DEBUG compiles in the search profile (SearchProfile, search.h):
 # counters of what the search does, printed by "bench" after its results and
@@ -197,11 +232,23 @@ if(FACON_DEBUG)
     message(STATUS "FACON_DEBUG: enabled (search profile, pruning log)")
 endif()
 
+# FACON_TUNE builds the binary an SPSA tuner plays: the search's parameters
+# (src/tune.h) are variables there, each one a UCI option, and the "spsa"
+# command prints them as the list the tuner starts from. With its options
+# at their defaults it searches the same tree as the normal build, a little
+# slower (the parameters are read from memory): it stays OFF for every build
+# that plays or is measured, the tune aside.
+if(FACON_TUNE)
+    add_compile_definitions(FACON_TUNE)
+    message(STATUS "FACON_TUNE: enabled (search parameters as UCI options)")
+endif()
+
 # Sanitizers for Debug builds (Release builds are never instrumented).
 #   address -- AddressSanitizer + UndefinedBehaviorSanitizer: memory errors
 #              and undefined behavior. The default.
 #   thread  -- ThreadSanitizer: data races between the UCI thread and the
-#              search thread. Cannot be combined with ASan.
+#              search threads, and among the search threads themselves.
+#              Cannot be combined with ASan.
 #   none    -- plain Debug build.
 set(FACON_SANITIZER "address" CACHE STRING
     "Sanitizers for Debug builds: address (ASan + UBSan), thread (TSan), none")
@@ -246,6 +293,7 @@ set(SOURCES
     src/movegen.cpp
     src/movepick.cpp
     src/eval.cpp
+    src/kpk.cpp
     src/tt.cpp
     src/timeman.cpp
     src/search.cpp
@@ -254,12 +302,13 @@ set(SOURCES
     src/pyrrhic/tbprobe.c
 )
 
-# Pyrrhic (src/pyrrhic/, a library by another author: PROJECT_RULES.md), which
-# reads the Syzygy tablebases, is C that also compiles as C++. It is built as
-# C++, with the engine's compiler and flags: the project needs no C compiler,
-# and the macros the library asks its host for can call the engine's inline
-# functions (src/pyrrhic/tbconfig.h). tbprobe.c is the library's only file to
-# compile; it includes the other (tbchess.c) itself.
+# Pyrrhic (src/pyrrhic/), which reads the Syzygy tablebases, is a library by
+# another author, kept apart from the engine's own code, under its own
+# license (src/pyrrhic/LICENSE). It is C that also compiles as C++, and is
+# built as C++, with the engine's compiler and flags: the project needs no C
+# compiler, and the macros the library asks its host for can call the
+# engine's inline functions (src/pyrrhic/tbconfig.h). tbprobe.c is the
+# library's only file to compile; it includes the other (tbchess.c) itself.
 set_source_files_properties(src/pyrrhic/tbprobe.c PROPERTIES LANGUAGE CXX)
 
 # Pyrrhic reads the tables' data with unaligned loads (its read_le_u32() and
@@ -382,7 +431,8 @@ if(WIN32)
     endif()
 
     # Generate version.rc from version.rc.in and add to the build.
-    # The generated file contains the correct version numbers from PROJECT_VERSION.
+    # The generated file contains the correct version numbers from
+    # PROJECT_VERSION, and the executable's name from FACON_OUTPUT_NAME.
     configure_file(
         "${CMAKE_CURRENT_SOURCE_DIR}/src/version.rc.in"
         "${CMAKE_CURRENT_BINARY_DIR}/version.rc"
@@ -403,4 +453,5 @@ message(STATUS "Platform   : ${CMAKE_SYSTEM_NAME}")
 message(STATUS "Native CPU : ${NATIVE}")
 message(STATUS "LTO        : ${LTO}")
 message(STATUS "Profile    : ${FACON_DEBUG}")
+message(STATUS "Tune       : ${FACON_TUNE}")
 message(STATUS "-------------------------------------------")

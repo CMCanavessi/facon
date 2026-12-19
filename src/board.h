@@ -1,5 +1,5 @@
 // =============================================================================
-// Last modified: 2026-10-28 17:15
+// Last modified: 2026-12-07 15:05
 // board.h -- Chess board state representation
 //
 // The Board struct holds the complete state of a chess position and provides
@@ -8,6 +8,15 @@
 // We use two redundant representations kept in sync at all times:
 //   1. Bitboards: fast for bulk operations (attacks, move generation)
 //   2. Piece array: fast for "what piece is on square X?" queries
+//
+// Facon 1.0 -- Oxido
+//   - Initial implementation: StateInfo, what unmake_move() cannot work out
+//     again, and Board -- bitboards by piece type and by color plus a piece
+//     array, the side to move, castling rights, en passant square and move
+//     counters, the Zobrist hash and the history stack --, with set_fen()
+//     and get_fen(), make_move()/unmake_move(), the null move, the attack
+//     queries (attacked_by, attackers_to, is_attacked, in_check),
+//     is_legal(), is_repetition() and print(); the Zobrist key tables.
 //
 // Facon 1.3 -- Yunque
 //   - move_to_san(): castling check/mate fix.
@@ -65,6 +74,41 @@
 //   - has_repeated(): whether a position has occurred twice since the last
 //     capture or pawn move, within the window is_repetition() looks over,
 //     for the tablebases' ranking of the root (syzygy.h).
+//
+// Facon 1.9 -- Vaina
+//   - attacked_by() removed: nothing called it since the evaluation builds
+//     its attack maps in its own sweep.
+//   - game_ply removed: it was counted up and down with every move and never
+//     read.
+//   - Comment of MAX_GAME_HISTORY: the repetition scans look back
+//     min(half_move_clock, plies_from_null) plies and stop at the first
+//     entry kept. It said the half-move clock never exceeds 100, which
+//     nothing guarantees: a FEN may carry a larger one.
+//   - Header: the 1.0 section, which this file lacked, added.
+//   - history_ply declared before history[], next to the rest of the state
+//     every make and unmake touches, rather than 32 KB away from it.
+//   - Castling for Chess960, the single and the double version: the king
+//     and the rooks it castles with may stand on any files of the back
+//     rank, and each color has its own. Board gained the castling geometry
+//     -- for each right, the square of its rook, the squares that must be
+//     empty and the squares the king must not find attacked; for each
+//     square, the rights a move from it or to it takes away --, which
+//     set_fen() works out from the position. It replaces the fixed squares
+//     of standard chess that the castling code used. CASTLING_KING_TO,
+//     CASTLING_ROOK_TO and castling_index() give the squares where castling
+//     ends and the right a castling move plays.
+//   - set_fen() reads the castling field in X-FEN and Shredder-FEN as well,
+//     and takes a third argument, chess960: off, a castling right survives
+//     only with the king and the rook on their standard squares, as before;
+//     on, any castling geometry Chess960 allows is accepted. get_fen()
+//     writes X-FEN, which for standard chess is the same KQkq as before.
+//   - chess960, a new field: whether the position was set up under the
+//     rules of Chess960, set_fen()'s argument, which set_startpos() now
+//     takes too. It decides how castling is written in UCI: move_to_uci(),
+//     new, writes a castling move as the king taking its own rook in
+//     Chess960, the UCI convention there, and as the king's move to its
+//     castling square in standard chess; every other move as the
+//     move_to_uci() of types.h does.
 // =============================================================================
 
 #pragma once
@@ -112,10 +156,14 @@ struct StateInfo {
 
 // Size of the in-Board history window, in plies. This is NOT a game-length
 // limit: when the window fills, push_history() (board.cpp) compacts it by
-// discarding the oldest half, so game length is unbounded. Repetition
-// detection only ever looks back half_move_clock (<= 100) plies and an
-// in-flight search unwinds at most MAX_PLY frames, so the kept half always
-// contains everything either consumer can reach.
+// discarding the oldest half, so game length is unbounded. An in-flight
+// search unwinds at most MAX_PLY frames, and the repetition scans look back
+// min(half_move_clock, plies_from_null) plies -- 100 at most while the
+// 50-move rule is observed --, so the kept half holds everything either
+// consumer reaches. Nothing bounds the clock itself: a FEN may carry any
+// value, and a move list may play on past the limit. A scan that would
+// reach further back than the entries kept stops at the first of them (the
+// scans never index below 0), and a repetition that old goes unseen.
 constexpr int MAX_GAME_HISTORY = 1024;
 
 // How many (newest) entries a compaction keeps. Must exceed MAX_PLY plus
@@ -147,6 +195,37 @@ struct PsqAccumulator {
     int   eg;        // sum of the pieces' endgame piece-square weights
     Score material;  // sum of the pieces' PIECE_VALUE (the king counts 0)
 };
+
+// =============================================================================
+// CASTLING SQUARES
+// =============================================================================
+// The four castling rights are indexed by the position of their bit in
+// CastlingRights (types.h): 0 White kingside, 1 White queenside, 2 Black
+// kingside, 3 Black queenside. Right i belongs to color i / 2, and is the
+// queenside one when i is odd.
+//
+// Wherever the king and the rook start -- in Chess960 the king stands
+// anywhere between its two rooks --, castling ends on the same squares as
+// in standard chess: the king on the g-file (kingside) or the c-file
+// (queenside) of its back rank, the rook next to it on the f-file or the
+// d-file. Where they start is the board's business (the castling geometry,
+// Board below); where they end is fixed, and listed here.
+constexpr Square CASTLING_KING_TO[4] = { G1, C1, G8, C8 };
+constexpr Square CASTLING_ROOK_TO[4] = { F1, D1, F8, D8 };
+
+// A castling move is encoded as the king's move, typed CASTLING: from the
+// king's square to the square it lands on, one of CASTLING_KING_TO -- in
+// standard chess e1g1, e1c1, e8g8 or e8c8. The rook's squares are not in
+// the move; the board has them (castling_rook).
+//
+// The right a castling move plays, from the square its king lands on (the
+// move's to-square). The side is told by the file, not by the direction
+// the king moves: a king that starts on b1 goes right to castle queenside,
+// and one that already stands on its destination (on g1 castling kingside,
+// on c1 queenside) does not move at all.
+inline int castling_index(Square king_to) {
+    return (king_to >= A8 ? 2 : 0) + (file_of(king_to) == 2 ? 1 : 0);
+}
 
 // =============================================================================
 // BOARD
@@ -245,10 +324,56 @@ struct Board {
     // HISTORY STACK
     // -------------------------------------------------------------------------
     // We store one StateInfo per move made. When we unmake a move, we pop it.
+    // history_ply comes before the array: every make and unmake reads it,
+    // and after the 32 KB array it would sit in a cache line of its own, far
+    // from the rest of the state they touch.
 
-    StateInfo history[MAX_GAME_HISTORY];
     int       history_ply;  // Current depth in the history stack
-    int       game_ply;     // Total half-moves played from the starting position
+    StateInfo history[MAX_GAME_HISTORY];
+
+    // -------------------------------------------------------------------------
+    // CASTLING GEOMETRY
+    // -------------------------------------------------------------------------
+    // Where castling happens in this game. In standard chess the king starts
+    // on e1 (e8) with its rooks in the corners; in Chess960 the king starts
+    // on any square between its two rooks, and in the double version each
+    // color's squares are drawn apart, so nothing here assumes that one
+    // color mirrors the other. set_fen() works the geometry out for every
+    // right it keeps, and nothing changes it after that: a right is only
+    // ever lost, and while it is held neither its king nor its rook has
+    // moved. Entries of a right not held are never read. Rights are indexed
+    // as in CASTLING_KING_TO (above).
+    //
+    // These fields come after history[] on purpose: they are read only
+    // while a right is held, and placed before it they would push
+    // history_ply away from the rest of the state every make and unmake
+    // touches.
+
+    // The square of the rook that castles with right i.
+    Square   castling_rook[4];
+
+    // The squares that must be empty for right i: every square the king or
+    // the rook crosses or lands on, but the two pieces' own squares.
+    Bitboard castling_empty[4];
+
+    // The squares no enemy piece may attack for right i: those the king
+    // crosses and the one it lands on, even when that one is its own square
+    // (it does not move, but the rook leaving may expose it). The square it
+    // starts on is covered by the rule against castling out of check.
+    Bitboard castling_safe[4];
+
+    // The rights that survive a move from or to square s: the king's square
+    // takes away both rights of its color, the square of a right's rook
+    // takes away that right, and every other square keeps all four (15).
+    uint8_t  castling_mask[64];
+
+    // Whether the position was set up under the rules of Chess960 (set_fen()
+    // and set_startpos(), whose argument it keeps). The rules decide which
+    // castling rights survive the FEN; this decides how castling is
+    // written in UCI (move_to_uci() below), so that what the engine prints
+    // and what it reads follow the rules the position was read under. Every
+    // board made from this one, a search thread's included, keeps it.
+    bool     chess960;
 
     // -------------------------------------------------------------------------
     // CONSTRUCTORS / SETUP
@@ -270,13 +395,26 @@ struct Board {
     // en passant square is kept only when the side to move can capture
     // there legally, as make_move() does. The full list of checks is at the
     // definition in board.cpp.
-    bool set_fen(const std::string& fen, std::string* error = nullptr);
+    //
+    // The castling field may be written in standard FEN (KQkq), in X-FEN
+    // or in Shredder-FEN (the files of the castling rooks, "HAha"). With
+    // chess960 off, a right survives only in its standard form -- the king
+    // on e1 (e8), the rook in its corner -- and any other is dropped as
+    // stale; with it on, the king and the rook may stand on any squares the
+    // rules of Chess960 allow.
+    bool set_fen(const std::string& fen, std::string* error = nullptr,
+                 bool chess960 = false);
 
-    // Return the FEN string for the current position
+    // Return the FEN string for the current position. The castling field is
+    // X-FEN: K, Q, k, q name a right whose rook is the outermost one of its
+    // color on that side of the king -- in standard chess, always --, and
+    // the file of the rook names any other.
     std::string get_fen() const;
 
-    // Set up the standard starting position
-    void set_startpos();
+    // Set up the standard starting position, under the rules of Chess960
+    // when chess960 is on (set_fen()): the castling is the same, but it is
+    // written as Chess960 writes it (move_to_uci()).
+    void set_startpos(bool chess960 = false);
 
     // -------------------------------------------------------------------------
     // PIECE QUERIES
@@ -320,9 +458,6 @@ struct Board {
     // -------------------------------------------------------------------------
     // CHECK AND ATTACK QUERIES
     // -------------------------------------------------------------------------
-
-    // Return a bitboard of all squares attacked by the given color
-    Bitboard attacked_by(Color c) const;
 
     // Return a bitboard of all pieces of color 'c' that attack square 's'
     Bitboard attackers_to(Square s, Color c) const;
@@ -371,6 +506,21 @@ struct Board {
     // Requires board state for piece type, disambiguation, and check detection.
     // Examples: "e4", "Nf3", "Bxd5", "O-O", "e8=Q+", "Rxd1#"
     std::string move_to_san(Move m) const;
+
+    // The move as UCI writes it in this position: "e2e4", "e7e8q", and
+    // "0000" for MOVE_NONE, as move_to_uci() of types.h writes every move
+    // -- but castling. In a Chess960 position (chess960) castling is
+    // written as the king taking its own rook, from the king's square to
+    // the rook's ("e1h1", "b1a1"), the convention of UCI's Chess960; in
+    // standard chess, as the king's move to its castling square ("e1g1").
+    // In Chess960 the king's move would not do: with the king on f1 and its
+    // rook on h1, castling short and the king's step to g1 would both be
+    // "f1g1". So in either notation no two moves of a position share a
+    // text, which the engine's reading of moves relies on (parse_move(),
+    // uci.cpp): the king never steps onto its own rook, and in standard
+    // chess it never moves two squares but to castle. Every move the
+    // engine prints, and every move it reads, goes through here.
+    std::string move_to_uci(Move m) const;
 
     // Returns true if the current position has occurred before in the line
     // that led to it: the game moves and the search's moves, back to the

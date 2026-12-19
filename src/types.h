@@ -1,5 +1,5 @@
 // =============================================================================
-// Last modified: 2026-10-25 01:15
+// Last modified: 2026-12-07 15:05
 // types.h -- Core type definitions for the Facon chess engine
 //
 // This file defines all the fundamental types used throughout the engine:
@@ -16,7 +16,7 @@
 //     make_move / make_promotion / from_sq / to_sq / move_type /
 //     promotion_type. CastlingRights mask. Score type with constants
 //     SCORE_INFINITE / SCORE_NONE / SCORE_MATE / SCORE_DRAW and
-//     is_mate_score(). MAX_MOVES (256) and MAX_PLY (256). square_to_string()
+//     is_mate_score(). MAX_MOVES (256) and MAX_PLY (128). square_to_string()
 //     for algebraic notation conversion.
 //
 // Facon 1.4 -- Hoja
@@ -45,6 +45,18 @@
 //     in plies, down to SCORE_TB_WIN_MIN -- the mates' 512-ply window.
 //     is_tb_score() tests the band, is_decisive_score() the band and the
 //     mates together. The search keeps every evaluation below the band.
+//
+// Facon 1.9 -- Vaina
+//   - NO_COLOR and SCORE_NONE removed: nothing used either of them.
+//   - <cstdlib> included instead of <cmath>: the score tests take the
+//     std::abs() of an int, which <cstdlib> declares.
+//   - Header: the 1.0 section above gives MAX_PLY the value it had in 1.0,
+//     128, again. It had been rewritten as 256 when 1.7 raised the constant.
+//   - Comment of MAX_PLY: the three search functions with a ply guard, by
+//     their names.
+//   - Comment of move_to_uci(): it writes castling as standard chess does;
+//     what the engine prints goes through Board::move_to_uci() (board.h),
+//     which writes it as Chess960 does when the position is one.
 // =============================================================================
 
 #pragma once
@@ -52,7 +64,7 @@
 #include <cstdint>   // uint8_t, uint16_t, uint32_t, uint64_t
 #include <string>    // std::string
 #include <cassert>   // assert()
-#include <cmath>     // std::abs() in is_mate_score() and the tablebase tests
+#include <cstdlib>   // std::abs(int) in is_mate_score() and the tablebase tests
 
 // =============================================================================
 // BASIC TYPES
@@ -67,9 +79,8 @@ using Bitboard = uint64_t;
 // =============================================================================
 
 enum Color : uint8_t {
-    WHITE    = 0,
-    BLACK    = 1,
-    NO_COLOR = 2
+    WHITE = 0,
+    BLACK = 1
 };
 
 // Flip the color: WHITE -> BLACK, BLACK -> WHITE
@@ -235,7 +246,6 @@ enum CastlingRights : uint8_t {
 using Score = int;
 
 constexpr Score SCORE_INFINITE = 30000;   // Used as alpha/beta bounds in search
-constexpr Score SCORE_NONE     = 32001;   // Uninitialized / invalid score
 constexpr Score SCORE_MATE     = 29000;   // Base mate score (adjusted by ply)
 constexpr Score SCORE_DRAW     = 0;       // Draw score
 
@@ -279,12 +289,13 @@ inline bool is_decisive_score(Score s) {
 constexpr int MAX_MOVES = 256;   // Safe upper bound on moves in any position
 
 // Maximum search-line length in plies. Lines that reach the cap return a
-// static evaluation instead of extending (ply guards in negamax() and
-// qsearch()); the cap bounds recursion depth (thread stack) and the per-ply
-// arrays. 256 covers selective depths beyond anything reachable at
-// realistic time controls, keeps 2D table indexing a power of two, and fits
-// comfortably inside the 512-ply windows of the mate and tablebase scores
-// (is_mate_score(), is_tb_score(), score_to_tt()/score_from_tt()).
+// static evaluation instead of extending (ply guards in negamax(),
+// quiescence() and quiescence_evasions()); the cap bounds recursion depth
+// (thread stack) and the per-ply arrays. 256 covers selective depths beyond
+// anything reachable at realistic time controls, keeps 2D table indexing a
+// power of two, and fits comfortably inside the 512-ply windows of the mate
+// and tablebase scores (is_mate_score(), is_tb_score(),
+// score_to_tt()/score_from_tt()).
 constexpr int MAX_PLY   = 256;
 
 // =============================================================================
@@ -306,6 +317,12 @@ inline std::string square_to_string(Square s) {
 
 // Convert a Move to its UCI string representation.
 // Examples: normal move -> "e2e4", promotion -> "e7e8q", null -> "0000"
+// Castling comes out as the king's move to its castling square ("e1g1"),
+// the notation of standard chess; under the rules of Chess960 UCI writes
+// it as the king taking its own rook, which takes the position to know.
+// The engine prints and reads moves through Board::move_to_uci() (board.h),
+// which writes castling either way, as the position's rules say, and
+// every other move as this function does.
 inline std::string move_to_uci(Move m) {
     if (m == MOVE_NONE) return "0000";
     Square from = from_sq(m);

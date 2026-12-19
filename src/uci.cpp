@@ -1,5 +1,5 @@
 // =============================================================================
-// Last modified: 2026-10-28 11:45
+// Last modified: 2026-12-08 12:36
 // uci.cpp -- UCI protocol implementation
 //
 // Facon 1.0 -- Oxido
@@ -213,6 +213,101 @@
 //     "SyzygyProbeLimit" (default 7, 0 to 7) are counts, parsed and
 //     reported as "Hash" and "Threads" are; a search reads them as it
 //     starts.
+//
+// Facon 1.9 -- Vaina
+//   - cmd_setoption(): an option's name is matched without regard to case
+//     (same_option_name()), as the UCI specification asks: "setoption name
+//     hash value 64" sets Hash. A name in another case used to be ignored in
+//     silence. The messages of the two Syzygy counts print the name as the
+//     engine declares it.
+//   - cmd_go(): "depth 0", "movetime 0" and "nodes 0" are reported
+//     ("<name> value invalid, ignored"), like any other value that cannot be
+//     used. A 0 reads as "not given", so they were dropped in silence and
+//     the search ran without the limit the command seemed to set.
+//   - perft() tests legality as the search does -- make the move, see
+//     whether the mover's king is attacked, unmake -- instead of calling
+//     Board::is_legal(), which copies the whole board for every move it
+//     tests: the same counts, about thirty times faster. Its comment said
+//     the moves at depth 1 were counted without being made.
+//   - cmd_perft(): the depth is read as the options' counts are
+//     (parse_option_count()), from 1 to MAX_PLY - 1, and any other text gets
+//     one message, "perft: invalid depth (1 to 255)". The hand-written
+//     parser overflowed an int on any number above 2,147,483,647.
+//     "perft divide" prints its moves with move_to_uci() and tests legality
+//     as perft() does.
+//   - cmd_eval() and cmd_trace() build their text in a string stream and
+//     write it in one piece, as "precision" does: their column manipulators
+//     no longer act on std::cout, which the search threads print to.
+//   - cmd_bench() and run_bench() return whether the bench ran -- false when
+//     an option was refused --, for the command line's exit code (main.cpp).
+//   - Comment correction: the bench's default depth is 25.
+//   - cmd_precision(): a record whose position has a single legal move is
+//     skipped by counting its moves. The search used to answer such a
+//     position without searching, and the command skipped the records
+//     whose search returned depth 0; the search now plays the move after
+//     an iteration at depth 1 (search.cpp go()), not at the record's
+//     depth, so the count decides instead.
+//   - Comments of "eval" and "trace": their checks against evaluate() also
+//     compare eval_weights[] with the packed copy of the weights that the
+//     evaluation adds (eval.cpp).
+//   - cmd_trace(): the dump's columns are wider, for the mobility tables
+//     (eval.h): four digits for a slot index (NUM_WEIGHTS passed 1000) and
+//     sixteen characters for a group name ("MOBILITY_KNIGHT" has fifteen).
+//     Its comment says how to read an offset in a mobility table.
+//   - Comments of "eval" and "trace": evaluate() also takes each king's
+//     shelter and storm from a cache of the evaluation context (eval.h),
+//     which their checks exercise too.
+//   - cmd_eval() prints each king's danger sums before the transform, under
+//     the totals: the KING_DANGER row holds the penalties the transform made
+//     of them (eval.h). cmd_trace() dumps each king's counts of the
+//     KING_DANGER pairs after the coefficients, among which that group's
+//     slots are always 0.
+//   - cmd_eval() prints the complexity of the position under the danger
+//     sums: the endgame value its transform read, the sum of its terms and
+//     the adjustment, which the COMPLEXITY row holds (eval.h). cmd_trace()
+//     prints the material within additional_score, which the transform
+//     reads, and dumps the position's counts of the COMPLEXITY pairs after
+//     the danger counts; that group's slots are always 0 among the
+//     coefficients too.
+//   - cmd_eval() prints the verdict of the king and pawn against king
+//     bitbase (kpk.h) after the mopup, with the bonus a won position gets,
+//     and names the endgame scale of a drawn one; cmd_trace()'s
+//     additional_score counts that bonus too, and its label says so.
+//   - The tune build (tune.h): "uci" lists the search's parameters as spin
+//     options, "setoption" sets them -- in their ranges, as it does the
+//     counts --, and the new "spsa" command prints them as the list an
+//     SPSA tuner starts from. A normal build has none of the three.
+//   - The "Move Overhead" option (timeman.h): milliseconds, 0 to
+//     MOVE_OVERHEAD_MAX, default 100, the margin the time manager always
+//     kept. "setoption" checks it as it does the other counts and keeps it
+//     in move_overhead_; cmd_go() hands it to the time manager.
+//   - Chess960: the "UCI_Chess960" option, a check, off by default. On, a
+//     "position" command reads its position under the rules of Chess960 --
+//     the castling field in standard FEN, X-FEN or Shredder-FEN, the king
+//     and the rooks on any squares those rules allow --, and castling is
+//     written as UCI's Chess960 writes it, the king taking its own rook:
+//     in "bestmove", "info ... pv", "currmove", the moves of "position"
+//     and perft's divide, all through Board::move_to_uci(). Off, nothing
+//     changes. "precision" reads its records under the rules of Chess960,
+//     which take any position either game leaves.
+//   - MultiPV: the "MultiPV" option, a count from 1 to MULTIPV_MAX (search.h),
+//     1 by default: how many lines a search reports, the best first.
+//     "setoption" checks it as it does the other counts and keeps it in
+//     multipv_; cmd_go() hands it to the search. The bench and "precision"
+//     report one line, whatever the option says.
+//   - Pondering: the "Ponder" option, a check, off by default, which
+//     ponder_ holds; with it on, bestmove names the move to ponder on.
+//     "go ponder" searches on the opponent's time (TM.ponder, timeman.h)
+//     whatever the option says, and the new "ponderhit" command turns it
+//     into a normal search (cmd_ponderhit()).
+//   - cmd_go(): "searchmoves" restricts the root to the legal moves after
+//     it, up to the next keyword (is_go_keyword()); a token that is no
+//     legal move is reported and skipped, and with none left the search
+//     searches every move and says so. The moves go to the search
+//     (Searcher.start()).
+//   - cmd_go(): "mate N" looks for a mate in N moves (TM.mate_limit), read
+//     as a depth is -- 0 refused, more than MAX_PLY / 2 clamped -- where
+//     the keyword used to be ignored.
 // =============================================================================
 
 #include "version.h"
@@ -230,6 +325,7 @@
 #include <iomanip>  // std::setw, std::setprecision -- the columns of "eval",
                     // "trace" and "precision"
 #include <vector>   // std::vector -- the token list of a "go" command
+#include <algorithm> // std::find() -- the moves of "searchmoves" (cmd_go())
 #ifdef _WIN32
 #  include <io.h>
 #  define IS_INTERACTIVE() (_isatty(_fileno(stdin)))
@@ -247,12 +343,17 @@ UCI Uci;
 // Parse a UCI move string (e.g. "e2e4", "e7e8q") into a Move, in the given
 // position. We generate all pseudo-legal moves, find the one whose UCI
 // string matches, and accept it only if it is legal; MOVE_NONE otherwise.
+// The strings are the ones the engine prints (Board::move_to_uci()), so
+// castling is read as it is written in the position: the king taking its
+// own rook under the rules of Chess960 ("e1h1"), the king's move to its
+// castling square in standard chess ("e1g1"), and in Chess960 the latter
+// is not castling at all.
 // The text comparison comes first because is_legal() copies the board:
 // testing legality only for the matching move costs one copy per parsed
 // move instead of one per pseudo-legal move tried, which kept a long
 // "position ... moves" list measurably slow. UCI strings are unique among
-// pseudo-legal moves, so the order of the two tests cannot change the
-// result.
+// pseudo-legal moves, in either notation (see Board::move_to_uci()), so
+// the order of the two tests cannot change the result.
 
 static Move parse_move(const Board& board, const std::string& str) {
     MoveList moves;
@@ -261,7 +362,7 @@ static Move parse_move(const Board& board, const std::string& str) {
     for (int i = 0; i < moves.count; i++) {
         Move m = moves.moves[i];
         // Cheap text test first: a string compare, no board copy.
-        if (move_to_uci(m) != str) continue;
+        if (board.move_to_uci(m) != str) continue;
         // The only candidate with this text. If it is not legal (it would
         // leave our king in check), no other move can match, so the token
         // is rejected right away.
@@ -304,6 +405,14 @@ void UCI::cmd_uci() {
     std::cout << "option name Threads type spin default " << THREADS_DEFAULT
               << " min 1"
               << " max " << THREADS_MAX << "\n";
+    std::cout << "option name MultiPV type spin default " << MULTIPV_DEFAULT
+              << " min 1"
+              << " max " << MULTIPV_MAX << "\n";
+    std::cout << "option name Ponder type check default false\n";
+    std::cout << "option name Move Overhead type spin default "
+              << MOVE_OVERHEAD_DEFAULT
+              << " min 0"
+              << " max " << MOVE_OVERHEAD_MAX << "\n";
     std::cout << "option name SyzygyPath type string default <empty>\n";
     std::cout << "option name SyzygyProbeDepth type spin default "
               << Syzygy::PROBE_DEPTH_DEFAULT
@@ -313,6 +422,17 @@ void UCI::cmd_uci() {
               << Syzygy::PROBE_LIMIT_DEFAULT
               << " min " << Syzygy::PROBE_LIMIT_MIN
               << " max " << Syzygy::PROBE_LIMIT_MAX << "\n";
+    std::cout << "option name UCI_Chess960 type check default false\n";
+#ifdef FACON_TUNE
+    // The tune build's parameters (tune.h), a spin option each.
+    int count = 0;
+    const TuneParam* params = SearchWorker::tune_params(count);
+    for (int i = 0; i < count; i++)
+        std::cout << "option name " << params[i].name
+                  << " type spin default " << params[i].def
+                  << " min " << params[i].min
+                  << " max " << params[i].max << "\n";
+#endif
     std::cout << "uciok\n" << std::flush;
 }
 
@@ -356,6 +476,12 @@ void UCI::cmd_ucinewgame() {
 // Syntax: position startpos [moves e2e4 e7e5 ...]
 //         position fen <fen_string> [moves ...]
 //
+// With "UCI_Chess960" on, the position is read under the rules of Chess960:
+// the FEN's castling field may name rooks anywhere on the back rank (X-FEN
+// or Shredder-FEN), and castling in the moves is the king taking its own
+// rook ("e1h1"), as the engine writes it too. Off, the standard rules, and
+// castling is "e1g1".
+//
 // Atomic: the position is built on a scratch board, and board_ is replaced
 // only once the FEN and every move have been accepted. On the first
 // problem an info string says what was rejected and the previous position
@@ -372,8 +498,12 @@ void UCI::cmd_position(std::istringstream& ss) {
     std::string token;
     ss >> token;
 
+    // Both read the position under the rules "UCI_Chess960" says, and the
+    // position keeps them: they decide which castling rights a FEN keeps,
+    // and how castling is written and read (Board::move_to_uci()), here
+    // for the moves below and in the search's output.
     if (token == "startpos") {
-        pos.set_startpos();
+        pos.set_startpos(chess960_);
         // Only "moves" (or nothing) may follow.
         if (ss >> token && token != "moves") {
             std::cout << "info string position command invalid, position unchanged\n"
@@ -390,7 +520,7 @@ void UCI::cmd_position(std::istringstream& ss) {
             fen += token;
         }
         std::string error;
-        if (!pos.set_fen(fen, &error)) {
+        if (!pos.set_fen(fen, &error, chess960_)) {
             std::cout << "info string FEN invalid (" << error
                       << "), position unchanged\n" << std::flush;
             return;
@@ -426,7 +556,32 @@ void UCI::cmd_position(std::istringstream& ss) {
 // COMMAND: go
 // =============================================================================
 // Syntax: go [wtime X] [btime X] [winc X] [binc X] [movestogo X]
-//            [movetime X] [depth X] [nodes X] [infinite]
+//            [movetime X] [depth X] [nodes X] [mate X] [infinite] [ponder]
+//            [searchmoves M1 M2 ...]
+//
+// "ponder" searches on the opponent's time, in the position after the move
+// the GUI expects the opponent to play (the last of "position"): nothing
+// stops it on time until "ponderhit" (cmd_ponderhit()), and bestmove waits
+// for "ponderhit" or "stop". Its limits are those of the clock it comes
+// with, counted from this command (TM.ponder, timeman.h). It is accepted
+// whatever the "Ponder" option says.
+//
+// "mate X" searches for a mate in X moves (TM.mate_limit, timeman.h): the
+// search stops once it finds one, for either side, as the info line counts
+// it (MATE SEARCH, go(), search.cpp). The other limits given still apply;
+// with none, and no clock, only the mate, "stop" or the deepest iteration
+// ends it. X is read as a depth is, and clamped to MAX_PLY / 2: a mate in
+// X moves is 2X - 1 plies away, and the deepest iteration searches
+// MAX_PLY - 1.
+//   info string mate value too large, clamped to <MAX_PLY / 2>
+//
+// "searchmoves" restricts the root to the moves after it, up to the next
+// keyword or the end of the line: UCI does not say that it comes last, and
+// no move is written like a keyword. A token that is not a legal move of
+// the position is reported and skipped, and a move named twice counts
+// once. When none is left, the search searches every move, and says so.
+//   info string searchmoves move <token> illegal, ignored
+//   info string searchmoves no legal move given, searching all moves
 //
 // Values are parsed as 64-bit integers with saturation, never with
 // operator>> into an int: a value past the int range used to leave the
@@ -440,11 +595,14 @@ void UCI::cmd_position(std::istringstream& ss) {
 //   info string depth value too large, clamped to <MAX_PLY - 1>
 // The four clock values (wtime, btime, winc, binc) may be negative: some
 // GUIs let a clock run past zero before reporting it. All other values
-// must be non-negative. 0 means "not given" for every limit, as before.
+// must be non-negative. 0 means "not given" for every limit, so a depth, a
+// movetime, a node count or a mate of 0 would limit nothing: those four
+// are reported as invalid and ignored, like a value that is not a number.
 
-// Bound for every 64-bit "go" value except depth. 10^15 ms is about 31,700
-// years and 10^15 nodes is beyond any search; the bound keeps the time
-// manager's products and 2/5 caps far from int64 overflow.
+// Bound for every 64-bit "go" value except depth and mate, which have bounds
+// of their own (cmd_go()). 10^15 ms is about 31,700 years and 10^15 nodes
+// is beyond any search; the bound keeps the time manager's products and 2/5
+// caps far from int64 overflow.
 static constexpr int64_t GO_VALUE_MAX = 1000000000000000LL;
 
 // Parses a decimal integer token for a "go" parameter. Returns false if the
@@ -487,6 +645,18 @@ static bool parse_go_value(const std::string& token, bool allow_negative,
     return true;
 }
 
+// Whether a token is one of the keywords of "go": the moves of
+// "searchmoves" end at the first one that is (cmd_go()). No move is
+// written like any of them.
+static bool is_go_keyword(const std::string& token) {
+    return token == "wtime"     || token == "btime"
+        || token == "winc"      || token == "binc"
+        || token == "movestogo" || token == "movetime"
+        || token == "depth"     || token == "nodes"
+        || token == "mate"      || token == "infinite"
+        || token == "ponder"    || token == "searchmoves";
+}
+
 void UCI::cmd_go(std::istringstream& ss) {
     // A search still running from a previous "go" (a GUI that did not send
     // "stop" first) is stopped and waited for before anything is reset: it
@@ -496,8 +666,10 @@ void UCI::cmd_go(std::istringstream& ss) {
     Searcher.stop_and_wait();
 
     // Clears every limit and the stop flag, on this thread, before the new
-    // search thread exists.
+    // search thread exists, and gives the time manager the "Move Overhead"
+    // option's value (timeman.h), which reset() set back to its default.
     TM.reset();
+    TM.move_overhead = move_overhead_;
 
     // The parameters are split into tokens first, instead of being read
     // straight from the stream with operator>>, so the parser can look at
@@ -507,12 +679,46 @@ void UCI::cmd_go(std::istringstream& ss) {
     for (std::string t; ss >> t; )
         tokens.push_back(t);
 
+    // The root moves of "searchmoves", legal moves of the position, each
+    // once; none for every move. searchmoves_given: the keyword came, with
+    // a legal move or not.
+    MoveList search_moves;
+    bool     searchmoves_given = false;
+
     for (size_t i = 0; i < tokens.size(); i++) {
         const std::string& key = tokens[i];
 
+        if (key == "searchmoves") {
+            // Its moves run to the next keyword or the end of the line. A
+            // token that is no legal move of the position is reported and
+            // skipped, and a move named twice is kept once -- which also
+            // keeps the list within the position's legal moves, so it never
+            // outgrows MoveList.
+            searchmoves_given = true;
+            while (i + 1 < tokens.size() && !is_go_keyword(tokens[i + 1])) {
+                const std::string& token = tokens[++i];
+                const Move m = parse_move(board_, token);
+                if (m == MOVE_NONE) {
+                    std::cout << "info string searchmoves move "
+                              << printable_token(token) << " illegal, ignored\n"
+                              << std::flush;
+                    continue;
+                }
+                if (std::find(search_moves.moves,
+                              search_moves.moves + search_moves.count, m)
+                    == search_moves.moves + search_moves.count)
+                    search_moves.add(m);
+            }
+            continue;
+        }
         if (key == "infinite") {
             TM.infinite      = true;   // no time limit
             TM.wait_for_stop = true;   // bestmove only after "stop" / "quit"
+            continue;
+        }
+        if (key == "ponder") {
+            TM.ponder    = true;   // on the opponent's time, from now
+            TM.pondering = true;   // until "ponderhit" clears it
             continue;
         }
 
@@ -520,7 +726,7 @@ void UCI::cmd_go(std::istringstream& ss) {
         bool is_clock = (key == "wtime" || key == "btime"
                       || key == "winc"  || key == "binc");
         bool known    = is_clock || key == "movetime" || key == "movestogo"
-                     || key == "depth" || key == "nodes";
+                     || key == "depth" || key == "nodes" || key == "mate";
         if (!known) continue;  // unknown keyword: ignored, as UCI requires
 
         // The value is the next token. If there is none (end of line) or it
@@ -536,6 +742,22 @@ void UCI::cmd_go(std::istringstream& ss) {
         }
         i++;  // the value is consumed
 
+        // A depth, a movetime, a node count or a mate of 0 is no limit at
+        // all: the time manager and the search read 0 as "not given", so
+        // the search would run exactly as if the keyword were absent, while
+        // the command looked as if it had set a limit. Reported like any
+        // other value that cannot be used; the token is a number, so it
+        // stays consumed. (The clocks, the increments and movestogo keep
+        // their 0: for them it is a real value, or the plain absence the
+        // GUI meant.)
+        if (value == 0
+            && (key == "depth" || key == "movetime" || key == "nodes"
+                || key == "mate")) {
+            std::cout << "info string " << key << " value invalid, ignored\n"
+                      << std::flush;
+            continue;
+        }
+
         if (key == "depth") {
             // Declare-and-enforce, same principle as the Hash option: the
             // search indexes depth-sized tables (LMR_table) and caps lines
@@ -549,6 +771,20 @@ void UCI::cmd_go(std::istringstream& ss) {
             continue;
         }
 
+        if (key == "mate") {
+            // The same principle: a mate in N moves is 2N - 1 plies away,
+            // and the deepest iteration searches MAX_PLY - 1, so a mate in
+            // more than MAX_PLY / 2 moves is beyond any of them. Clamped
+            // and reported.
+            if (value > MAX_PLY / 2) {
+                value = MAX_PLY / 2;
+                std::cout << "info string mate value too large, clamped to "
+                          << (MAX_PLY / 2) << "\n" << std::flush;
+            }
+            TM.mate_limit = int(value);
+            continue;
+        }
+
         // The value saturated at +/-GO_VALUE_MAX: report it, then use the
         // clamped value. A negative clamp can only come from a clock value.
         if (clamped) {
@@ -557,10 +793,11 @@ void UCI::cmd_go(std::istringstream& ss) {
                       << value << "\n" << std::flush;
         }
 
-        // Store the value. 0 keeps meaning "not given" for every limit, as
-        // before. "nodes" was parsed without a sign (allow_negative is only
-        // true for the clocks), so its value is >= 0 and the conversion to
-        // the unsigned node count is exact.
+        // Store the value. 0 keeps meaning "not given" for the clocks, the
+        // increments and movestogo; a movetime or a node count of 0 was
+        // refused above. "nodes" was parsed without a sign (allow_negative
+        // is only true for the clocks), so its value is >= 0 and the
+        // conversion to the unsigned node count is exact.
         if      (key == "wtime")     TM.time_white = value;
         else if (key == "btime")     TM.time_black = value;
         else if (key == "winc")      TM.inc_white  = value;
@@ -578,8 +815,16 @@ void UCI::cmd_go(std::istringstream& ss) {
     // legal moves), as UCI requires. The pool copies board_: the search
     // works on a stable copy, and the UCI loop may change board_ while it
     // runs. GUIs are expected to send "stop" before changing position, but
-    // this is convention rather than a strict UCI spec requirement.
-    Searcher.start(board_);
+    // this is convention rather than a strict UCI spec requirement. The
+    // number of lines to report is the "MultiPV" option's; whether
+    // bestmove names a move to ponder on, the "Ponder" option's. While the
+    // search ponders, bestmove waits for "ponderhit" or "stop". The moves
+    // of "searchmoves" go with it; when the keyword left none, the search
+    // searches every move, as UCI expects of a "go" without it.
+    if (searchmoves_given && search_moves.count == 0)
+        std::cout << "info string searchmoves no legal move given, "
+                     "searching all moves\n" << std::flush;
+    Searcher.start(board_, multipv_, ponder_, search_moves);
 }
 
 // =============================================================================
@@ -590,10 +835,24 @@ void UCI::cmd_stop() {
     // Signal the search to abort and wait for it. The main thread checks
     // TM.should_stop() every 2048 nodes and sets its abort flag, which
     // unwinds the recursion cleanly; it then stops the helpers. The same
-    // signal releases a "go infinite" search that already finished and is
-    // waiting to print bestmove. Returning only once "bestmove" is printed
-    // ensures the GUI always gets a response to its "stop".
+    // signal releases a "go infinite" or a pondering search that already
+    // finished and is waiting to print bestmove. Returning only once
+    // "bestmove" is printed ensures the GUI always gets a response to its
+    // "stop".
     Searcher.stop_and_wait();
+}
+
+// =============================================================================
+// COMMAND: ponderhit
+// =============================================================================
+
+void UCI::cmd_ponderhit() {
+    // The opponent played the move the search ponders on: from now on it
+    // is a normal search, under the limits of its "go ponder", counted from
+    // that command (timeman.h) -- it stops at once if the time manager
+    // would already have ended it. A search that ended while pondering
+    // prints its bestmove now. Without a pondering search, nothing happens.
+    Searcher.ponderhit();
 }
 
 // =============================================================================
@@ -601,20 +860,39 @@ void UCI::cmd_stop() {
 // =============================================================================
 // Syntax: setoption name <name> value <value>
 //
-// Five options. Four are counts: "Hash" (megabytes, HASH_MIN_MB to
+// Nine options. Six are counts: "Hash" (megabytes, HASH_MIN_MB to
 // HASH_MAX_MB, tt.h), "Threads" (search threads, 1 to THREADS_MAX,
-// search.h), "SyzygyProbeDepth" and "SyzygyProbeLimit" (syzygy.h, which
-// gives their ranges). A value that is not a number is reported and
-// ignored; one outside the range the option declares is clamped to it and
-// reported:
+// search.h), "MultiPV" (lines, 1 to MULTIPV_MAX, search.h),
+// "Move Overhead" (milliseconds, 0 to MOVE_OVERHEAD_MAX, timeman.h),
+// "SyzygyProbeDepth" and "SyzygyProbeLimit" (syzygy.h, which gives their
+// ranges). A value that is not a number is reported and ignored; one
+// outside the range the option declares is clamped to it and reported:
 //   info string <name> value invalid, ignored
 //   info string <name> value too large, clamped to <max>
 //   info string <name> value too small, set to <min>
-// The fifth, "SyzygyPath", names the tablebases' folders: its value is the
+// The seventh, "SyzygyPath", names the tablebases' folders: its value is the
 // rest of the line as it came, but for the blanks around it, so that a
 // folder's name keeps its spaces, and Syzygy::load() reports what it found
 // there. A change of "Hash", "Threads" or "SyzygyPath" stops a running
-// search first; the two Syzygy counts apply from the next search.
+// search first; "MultiPV", "Move Overhead" and the two Syzygy counts apply
+// from the next search.
+//
+// The last two, "UCI_Chess960" and "Ponder", are checks: "true" or
+// "false", in any case; any other value is reported and ignored, as an
+// invalid count is. "UCI_Chess960" applies from the next "position"
+// command, which reads its position under the rules it says
+// (cmd_position()); a running search is not stopped, and its position
+// keeps the rules it was read under. "Ponder" applies from the next "go":
+// with it on, bestmove names the move to ponder on.
+//
+// The tune build has an option for each of the search's parameters too
+// (tune.h): a count in the range its option declares, reported, clamped
+// and ignored as the six above are. A change stops a running search
+// first and applies from the next one.
+//
+// An option's name is matched without regard to case (same_option_name()
+// below), as the UCI specification asks: "setoption name hash value 64"
+// sets Hash. A name that matches no option is ignored.
 
 // Parses an option's value as a count: decimal digits only -- no sign, no
 // spaces inside. Returns false if the value is not such a number. Parsed by
@@ -641,6 +919,30 @@ static bool parse_option_count(const std::string& value, uint64_t max,
     return true;
 }
 
+// True if 'given', an option name as it came in a "setoption" command, is
+// the option the engine declares as 'declared', compared without regard to
+// case. The UCI specification says an option's name should not be case
+// sensitive; GUIs send the name as the engine declared it, but a person
+// typing "setoption name hash value 64" expects it to work too. Only the
+// ASCII letters are folded -- the declared names have no other kind -- and
+// by hand rather than with std::tolower(), whose answer depends on the C
+// locale and which is undefined for a negative char (a byte above 0x7F).
+static bool same_option_name(const std::string& given,
+                             const std::string& declared) {
+    if (given.size() != declared.size())
+        return false;
+    // An upper-case ASCII letter as its lower-case one ('A'..'Z' and
+    // 'a'..'z' are contiguous in ASCII, the same distance apart); any other
+    // character as it is.
+    auto lower = [](char c) {
+        return (c >= 'A' && c <= 'Z') ? char(c - 'A' + 'a') : c;
+    };
+    for (size_t i = 0; i < given.size(); i++)
+        if (lower(given[i]) != lower(declared[i]))
+            return false;
+    return true;
+}
+
 void UCI::cmd_setoption(std::istringstream& ss) {
     std::string token, name, value;
 
@@ -658,7 +960,7 @@ void UCI::cmd_setoption(std::istringstream& ss) {
     while (words >> token)
         value += (value.empty() ? "" : " ") + token;
 
-    if (name == "Hash") {
+    if (same_option_name(name, "Hash")) {
         // Defensive against malformed setoption commands (e.g. "setoption
         // name Hash value abc").
         uint64_t mb = 0;
@@ -692,7 +994,7 @@ void UCI::cmd_setoption(std::istringstream& ss) {
 
         TT.resize(int(mb));
     }
-    else if (name == "Threads") {
+    else if (same_option_name(name, "Threads")) {
         uint64_t count = 0;
         if (!parse_option_count(value, uint64_t(THREADS_MAX), count)) {
             std::cout << "info string Threads value invalid, ignored\n"
@@ -718,7 +1020,49 @@ void UCI::cmd_setoption(std::istringstream& ss) {
         Searcher.set_threads(int(count));
         Searcher.print_info();
     }
-    else if (name == "SyzygyPath") {
+    else if (same_option_name(name, "MultiPV")) {
+        uint64_t count = 0;
+        if (!parse_option_count(value, uint64_t(MULTIPV_MAX), count)) {
+            std::cout << "info string MultiPV value invalid, ignored\n"
+                      << std::flush;
+            return;
+        }
+
+        if (count > uint64_t(MULTIPV_MAX)) {
+            count = uint64_t(MULTIPV_MAX);
+            std::cout << "info string MultiPV value too large, clamped to "
+                      << MULTIPV_MAX << "\n" << std::flush;
+        } else if (count < 1) {
+            count = 1;
+            std::cout << "info string MultiPV value too small, set to 1\n"
+                      << std::flush;
+        }
+
+        // Read by "go" (cmd_go()), on this thread: a running search keeps
+        // the number of lines it started with.
+        multipv_ = int(count);
+    }
+    else if (same_option_name(name, "Move Overhead")) {
+        // Its range starts at 0, which a count cannot go below: only a
+        // value too large is clamped.
+        uint64_t ms = 0;
+        if (!parse_option_count(value, uint64_t(MOVE_OVERHEAD_MAX), ms)) {
+            std::cout << "info string Move Overhead value invalid, ignored\n"
+                      << std::flush;
+            return;
+        }
+        if (ms > uint64_t(MOVE_OVERHEAD_MAX)) {
+            ms = uint64_t(MOVE_OVERHEAD_MAX);
+            std::cout << "info string Move Overhead value too large, clamped"
+                         " to " << MOVE_OVERHEAD_MAX << "\n" << std::flush;
+        }
+
+        // Read when a search starts (cmd_go() copies it into the time
+        // manager), on this thread: a running search keeps the value it
+        // started with.
+        move_overhead_ = int64_t(ms);
+    }
+    else if (same_option_name(name, "SyzygyPath")) {
         // Without the blanks around it, a Windows line's "\r" among them.
         const size_t first = rest.find_first_not_of(" \t\r");
         const size_t last  = rest.find_last_not_of(" \t\r");
@@ -732,25 +1076,29 @@ void UCI::cmd_setoption(std::istringstream& ss) {
 
         Syzygy::load(path);
     }
-    else if (name == "SyzygyProbeDepth" || name == "SyzygyProbeLimit") {
-        const bool depth = (name == "SyzygyProbeDepth");
+    else if (same_option_name(name, "SyzygyProbeDepth")
+          || same_option_name(name, "SyzygyProbeLimit")) {
+        const bool depth = same_option_name(name, "SyzygyProbeDepth");
         const int  low   = depth ? Syzygy::PROBE_DEPTH_MIN : Syzygy::PROBE_LIMIT_MIN;
         const int  high  = depth ? Syzygy::PROBE_DEPTH_MAX : Syzygy::PROBE_LIMIT_MAX;
+        // The name the messages print: the option's as the engine declares
+        // it, whatever case the command used.
+        const char* option = depth ? "SyzygyProbeDepth" : "SyzygyProbeLimit";
 
         uint64_t count = 0;
         if (!parse_option_count(value, uint64_t(high), count)) {
-            std::cout << "info string " << name << " value invalid, ignored\n"
+            std::cout << "info string " << option << " value invalid, ignored\n"
                       << std::flush;
             return;
         }
 
         if (count > uint64_t(high)) {
             count = uint64_t(high);
-            std::cout << "info string " << name << " value too large, clamped to "
+            std::cout << "info string " << option << " value too large, clamped to "
                       << high << "\n" << std::flush;
         } else if (count < uint64_t(low)) {
             count = uint64_t(low);
-            std::cout << "info string " << name << " value too small, set to "
+            std::cout << "info string " << option << " value too small, set to "
                       << low << "\n" << std::flush;
         }
 
@@ -758,7 +1106,98 @@ void UCI::cmd_setoption(std::istringstream& ss) {
         // running search keeps the values it started with.
         (depth ? Syzygy::probe_depth : Syzygy::probe_limit) = int(count);
     }
+    else if (same_option_name(name, "UCI_Chess960")) {
+        // "true" and "false" are compared without regard to case, as the
+        // names are, and by the same function.
+        if (same_option_name(value, "true"))
+            chess960_ = true;
+        else if (same_option_name(value, "false"))
+            chess960_ = false;
+        else
+            std::cout << "info string UCI_Chess960 value invalid, ignored\n"
+                      << std::flush;
+        // Read by "position" (cmd_position()), on this thread.
+    }
+    else if (same_option_name(name, "Ponder")) {
+        // As "UCI_Chess960" above.
+        if (same_option_name(value, "true"))
+            ponder_ = true;
+        else if (same_option_name(value, "false"))
+            ponder_ = false;
+        else
+            std::cout << "info string Ponder value invalid, ignored\n"
+                      << std::flush;
+        // Read by "go" (cmd_go()), on this thread: a running search keeps
+        // the value it started with.
+    }
+#ifdef FACON_TUNE
+    else {
+        // The tune build's parameters (tune.h).
+        int count = 0;
+        TuneParam* params = SearchWorker::tune_params(count);
+        for (int i = 0; i < count; i++) {
+            TuneParam& param = params[i];
+            if (!same_option_name(name, param.name))
+                continue;
+
+            uint64_t number = 0;
+            if (!parse_option_count(value, uint64_t(param.max), number)) {
+                std::cout << "info string " << param.name
+                          << " value invalid, ignored\n" << std::flush;
+                return;
+            }
+            if (number > uint64_t(param.max)) {
+                number = uint64_t(param.max);
+                std::cout << "info string " << param.name
+                          << " value too large, clamped to " << param.max
+                          << "\n" << std::flush;
+            } else if (number < uint64_t(param.min)) {
+                number = uint64_t(param.min);
+                std::cout << "info string " << param.name
+                          << " value too small, set to " << param.min
+                          << "\n" << std::flush;
+            }
+
+            // The search threads read the parameters: they change only
+            // with every thread idle, as the TT does for "Hash".
+            Searcher.stop_and_wait();
+
+            param.value = int(number);
+            SearchWorker::tune_apply();
+            return;
+        }
+    }
+#endif
 }
+
+#ifdef FACON_TUNE
+// =============================================================================
+// COMMAND: spsa (tune build only, not part of the UCI spec)
+// =============================================================================
+// Prints the tune build's parameters (tune.h) as the list an SPSA tuner
+// starts from, one line each:
+//   <name>, int, <value>, <min>, <max>, <step>, <rate>
+// value is the option's value now -- the default, unless a "setoption"
+// changed it --, min and max its range, step the perturbation of the value
+// at the end of a tune, and rate the learning rate at the end, the same
+// for all. The format is OpenBench's.
+
+// The learning rate at the end of a tune: 0.002, the value Stockfish's
+// tuning method used.
+constexpr double SPSA_RATE_END = 0.002;
+
+void UCI::cmd_spsa() {
+    int count = 0;
+    const TuneParam* params = SearchWorker::tune_params(count);
+    // A stream of its own, in the default format: 0.5, 8, 0.002.
+    std::ostringstream list;
+    for (int i = 0; i < count; i++)
+        list << params[i].name << ", int, " << params[i].value
+             << ", " << params[i].min << ", " << params[i].max
+             << ", " << params[i].step << ", " << SPSA_RATE_END << "\n";
+    std::cout << list.str() << std::flush;
+}
+#endif
 
 // =============================================================================
 // COMMAND: d (display -- not part of UCI spec, used for debugging)
@@ -782,19 +1221,30 @@ void UCI::cmd_display() {
 //                  phase (positive = good for that side);
 //   W-B            White's contribution minus Black's, blended;
 //   W-B mg, W-B eg the raw middlegame and endgame poles of that difference.
-// Each blended column rounds on its own, so those columns need not add up
-// to the total. The raw poles do, exactly: the footer sums them and blends
-// the sums once, as the engine does. Then come material (PIECE_VALUE only --
-// the fitted material deltas live in the PST rows), mopup with the reason it
-// did or did not apply, the endgame scale with the signature that set it,
-// and the total from both points of view.
+// The KING_DANGER row, the group of the SAFETY method (eval.h), holds each
+// side's penalty, negated: what its king's danger sums came to through the
+// transform. The COMPLEXITY row, the group of the COMPLEXITY method, holds
+// the complexity's adjustment of the endgame pole, with the side it helps:
+// White's column when it is positive, Black's, negated, when it is
+// negative. Each blended column rounds on its own, so those columns need
+// not add up to the total. The raw poles do, exactly: the footer sums them
+// and blends the sums once, as the engine does. Then come material
+// (PIECE_VALUE only -- the fitted material deltas live in the PST rows),
+// mopup with the reason it did or did not apply, the verdict of the king and
+// pawn against king bitbase with its bonus, the endgame scale with the
+// signature that set it, and the total from both points of view; then each
+// king's danger sums, before the transform, or why the king has none; then
+// the complexity: the endgame value its transform read, the sum of its
+// terms, and the adjustment.
 //
 // The last line checks that total against evaluate() on the same position.
 // The two are computed independently -- the breakdown adds up its recorded
-// rows, counting every piece and pawn from scratch; evaluate() runs the walk
-// again, taking the pawn structure from the pawn cache (the UCI thread's own
-// context) and material and the piece-square terms from the board's running
-// sums (Board::psq) -- so a mismatch means a bug in one of the paths.
+// rows, counting every piece and pawn from scratch with the weights of
+// eval_weights[]; evaluate() runs the walk again, adding the packed copy of
+// the weights (eval.cpp), taking the pawn structure and each king's shelter
+// and storm from the caches of the UCI thread's own context, and material
+// and the piece-square terms from the board's running sums (Board::psq) --
+// so a mismatch means a bug in one of the paths.
 
 // Why the mopup term did or did not apply, as printed by "eval".
 static std::string mopup_note(MopupStatus status) {
@@ -811,6 +1261,22 @@ static std::string mopup_note(MopupStatus status) {
     return "";
 }
 
+// What the king and pawn against king bitbase (kpk.h) made of the
+// position, as printed by "eval"; `bonus` is the bonus of a won one, from
+// White's view.
+static std::string kpk_note(KpkStatus status, Score bonus) {
+    switch (status) {
+        case KpkStatus::NOT_KPK:
+            return "not applied: not king and pawn against king";
+        case KpkStatus::WIN:
+            return std::string(bonus > 0 ? "White" : "Black")
+                 + " wins (KPK bitbase)";
+        case KpkStatus::DRAW:
+            return "drawn (KPK bitbase): the endgame scale below";
+    }
+    return "";
+}
+
 // The material signature behind an endgame scale factor, as printed by
 // "eval". A switch on the factor's value: if two SCALE_* constants were ever
 // equal, the duplicate case labels would stop the build, so the mapping
@@ -819,6 +1285,8 @@ static const char* scale_note(int factor) {
     switch (factor) {
         case SCALE_NORMAL:  return "none";
         case SCALE_DRAWN:   return "the stronger side cannot force mate";
+        case SCALE_KPK_DRAWN:
+            return "king and pawn against king, drawn (KPK bitbase)";
         case SCALE_DRAWISH: return "rook against a single minor, no pawns";
         case SCALE_OCB:     return "opposite-coloured bishops, pawns within one";
         default:            return "";
@@ -841,6 +1309,13 @@ void UCI::cmd_eval() {
         return (mg * phase + eg * (256 - phase)) / 256;
     };
 
+    // The report is built in a string stream and written in one piece, as
+    // "precision" builds its own. The column manipulators (std::left,
+    // std::setw) then act on this stream alone: set on std::cout they would
+    // stay there for whatever is printed next, and std::cout is shared with
+    // the search threads -- the command may run during a search.
+    std::ostringstream out;
+
     // Layout: a label column, then five number columns. The label column
     // fits the longest label ("total, side to move (Black)", 27 characters)
     // with room to spare; a number column of 9 holds any value the
@@ -848,19 +1323,19 @@ void UCI::cmd_eval() {
     // below 100,000 even with every pawn promoted to a queen).
     constexpr int LABEL_W = 30;
     constexpr int NUM_W   = 9;
-    auto label = [](const std::string& text) {
-        std::cout << std::left << std::setw(LABEL_W) << text << std::right;
+    auto label = [&out](const std::string& text) {
+        out << std::left << std::setw(LABEL_W) << text << std::right;
     };
-    auto skip = [](int columns) {
-        std::cout << std::string(size_t(columns * NUM_W), ' ');
+    auto skip = [&out](int columns) {
+        out << std::string(size_t(columns * NUM_W), ' ');
     };
 
-    std::cout << "Static evaluation (centipawns; White's view unless noted)\n";
-    std::cout << "phase " << phase
+    out << "Static evaluation (centipawns; White's view unless noted)\n";
+    out << "phase " << phase
               << " (0 = bare kings, 256 = full non-pawn material)\n\n";
 
     label("group");
-    std::cout << std::setw(NUM_W) << "White" << std::setw(NUM_W) << "Black"
+    out << std::setw(NUM_W) << "White" << std::setw(NUM_W) << "Black"
               << std::setw(NUM_W) << "W-B"   << std::setw(NUM_W) << "W-B mg"
               << std::setw(NUM_W) << "W-B eg" << "\n";
 
@@ -872,54 +1347,84 @@ void UCI::cmd_eval() {
         mg_sum += mg;
         eg_sum += eg;
         label(WEIGHT_GROUPS[g].name);
-        std::cout << std::setw(NUM_W) << blend(b.mg[g][WHITE], b.eg[g][WHITE])
+        out << std::setw(NUM_W) << blend(b.mg[g][WHITE], b.eg[g][WHITE])
                   << std::setw(NUM_W) << blend(b.mg[g][BLACK], b.eg[g][BLACK])
                   << std::setw(NUM_W) << blend(mg, eg)
                   << std::setw(NUM_W) << mg
                   << std::setw(NUM_W) << eg << "\n";
     }
-    std::cout << std::string(size_t(LABEL_W + 5 * NUM_W), '-') << "\n";
+    out << std::string(size_t(LABEL_W + 5 * NUM_W), '-') << "\n";
 
     // The exact sums of the poles, then their single blend: the tuned part
     // of the score.
     label("tuned groups, summed poles");
     skip(3);
-    std::cout << std::setw(NUM_W) << mg_sum << std::setw(NUM_W) << eg_sum << "\n";
+    out << std::setw(NUM_W) << mg_sum << std::setw(NUM_W) << eg_sum << "\n";
     label("one blend at phase " + std::to_string(phase));
     skip(2);
-    std::cout << std::setw(NUM_W) << blend(mg_sum, eg_sum) << "\n";
+    out << std::setw(NUM_W) << blend(mg_sum, eg_sum) << "\n";
 
     label("material");
-    std::cout << std::setw(NUM_W) << b.material[WHITE]
+    out << std::setw(NUM_W) << b.material[WHITE]
               << std::setw(NUM_W) << b.material[BLACK]
               << std::setw(NUM_W) << (b.material[WHITE] - b.material[BLACK]) << "\n";
 
     label("mopup");
     skip(2);
-    std::cout << std::setw(NUM_W) << b.mopup << "  " << mopup_note(b.mopup_status) << "\n";
+    out << std::setw(NUM_W) << b.mopup << "  " << mopup_note(b.mopup_status) << "\n";
+
+    label("KPK bitbase");
+    skip(2);
+    out << std::setw(NUM_W) << b.kpk << "  "
+        << kpk_note(b.kpk_status, b.kpk) << "\n";
 
     label("endgame scale");
     skip(2);
-    std::cout << std::setw(NUM_W)
+    out << std::setw(NUM_W)
               << (std::to_string(b.endgame_scale) + "/" + std::to_string(SCALE_NORMAL))
               << "  " << scale_note(b.endgame_scale) << "\n";
 
     label("total, White's view");
     skip(2);
-    std::cout << std::setw(NUM_W) << total_white << "\n";
+    out << std::setw(NUM_W) << total_white << "\n";
     label(std::string("total, side to move (")
           + (board_.side_to_move == WHITE ? "White" : "Black") + ")");
     skip(2);
-    std::cout << std::setw(NUM_W) << total_stm << "\n\n";
+    out << std::setw(NUM_W) << total_stm << "\n\n";
 
-    std::cout << "check: evaluate() = " << engine_score
+    // Each king's danger sums before the transform; the KING_DANGER row
+    // above holds the penalties (negated) the transform made of them.
+    const int danger_row = weight_group_of(KING_DANGER_START);
+    out << "king danger, sums before the transform (the KING_DANGER row holds"
+           " the penalties):\n";
+    for (Color c : { WHITE, BLACK }) {
+        out << "  " << (c == WHITE ? "White" : "Black") << " king: ";
+        if (b.danger_gated[c])
+            out << "mg " << b.danger_mg[c] << ", eg " << b.danger_eg[c]
+                << " -> penalty mg " << -b.mg[danger_row][c]
+                << ", eg " << -b.eg[danger_row][c] << "\n";
+        else
+            out << "none: fewer than two enemy pieces reach its zone,"
+                   " an enemy queen counting as one\n";
+    }
+    out << "\n";
+
+    // The complexity: the endgame value its transform read, the sum of its
+    // terms and the adjustment, which the COMPLEXITY row above holds.
+    out << "complexity, on the endgame value (the COMPLEXITY row holds the"
+           " adjustment):\n";
+    out << "  endgame value " << b.complexity_value
+        << " (endgame pole + material), sum " << b.complexity_sum
+        << " -> adjustment " << b.complexity_adjust << "\n\n";
+
+    out << "check: evaluate() = " << engine_score
               << ", breakdown = " << total_stm;
     if (engine_score == total_stm)
-        std::cout << " -- match\n";
+        out << " -- match\n";
     else
-        std::cout << " -- *** MISMATCH *** delta = " << (engine_score - total_stm)
+        out << " -- *** MISMATCH *** delta = " << (engine_score - total_stm)
                   << " cp\n";
-    std::cout.flush();
+    std::cout << out.str() << std::flush;
 }
 
 // =============================================================================
@@ -928,27 +1433,41 @@ void UCI::cmd_eval() {
 // Syntax: trace
 //
 // Dumps the coefficient vector that trace_evaluate() produces for the
-// current position, plus the additional-score scalar, the phase weight and
-// the endgame scale factor -- every input score_from_trace() uses.
+// current position, each king's counts of the KING_DANGER pairs, the
+// position's counts of the COMPLEXITY pairs, the additional-score scalar and
+// the material within it, the phase weight and the endgame scale factor --
+// every input score_from_trace() uses.
 //
 // Before the dump, a fidelity check compares the engine's evaluate() value
 // with the score reconstructed from the trace under the live eval_weights[].
 // The trace comes from the same walk as evaluate(), so the check exercises
-// what still differs between the two: evaluate() reads the pawn cache (here
-// the UCI thread's own context) and the board's material and piece-square
-// sums (Board::psq), the trace computes every term from scratch, and the
-// reconstruction formula is score_from_trace()'s own. Any divergence is
-// flagged at the top of the output and must be fixed before the trace can be
-// trusted by external tooling.
+// what still differs between the two: evaluate() reads the caches of the
+// pawn structures and of the kings' pawn terms (here the UCI thread's own
+// context) and the board's material and piece-square sums (Board::psq), the
+// trace computes every term from scratch, and the reconstruction is
+// score_from_trace()'s own formula, over eval_weights[] where evaluate()
+// adds the weights' packed copy (eval.cpp). Any divergence is flagged at the
+// top of the output and must be fixed before the trace can be trusted by
+// external tooling.
 //
 // The dump lists the non-zero coefficients, one line per (MG, EG) pair: the
 // index of the MG slot, the group it belongs to (WEIGHT_GROUPS in eval.h), and
 // where in the group -- the table square for a piece-square group, the
-// offset within the group otherwise -- followed by the count. Every term
-// counts the same on its MG and its EG slot, so one count is printed; should
-// the two ever differ, both are shown. Counts are White minus Black, and a
-// Black piece counts on the square of the table it reads, i.e. mirrored
-// (a black knight on c6 counts on c3).
+// offset within the group otherwise (in a mobility table, twice the number
+// of squares reached) -- followed by the count. Every term counts the same
+// on its MG and its EG slot, so one count is printed; should the two ever
+// differ, both are shown. Counts are White minus Black, and a Black piece
+// counts on the square of the table it reads, i.e. mirrored (a black knight
+// on c6 counts on c3).
+//
+// The KING_DANGER group, the SAFETY method (eval.h), comes next: its slots
+// are always 0 among the coefficients, and each king's counts are listed
+// instead, one line per pair that either king counts, with the offset in
+// the group -- the counts of a king that the gate kept out are all 0. The
+// COMPLEXITY group, the COMPLEXITY method, comes last: its slots are always
+// 0 among the coefficients too, and the position's counts are listed, one
+// line per pair it counts (its constant always), with the offset in the
+// group.
 
 void UCI::cmd_trace() {
     EvalTrace trace;
@@ -957,36 +1476,43 @@ void UCI::cmd_trace() {
     Score engine_score = evaluate(board_, eval_ctx_);
     Score trace_score  = score_from_trace(trace, eval_weights, board_.side_to_move);
 
-    std::cout << "=== trace ===\n";
-    std::cout << "phase_mg         : " << trace.phase_mg << " /256\n";
-    std::cout << "additional_score : " << trace.additional_score
-              << " cp  (material + mopup, from White's POV)\n";
-    std::cout << "endgame_scale    : " << trace.endgame_scale
+    // Built in a string stream and written in one piece, as "eval" is: the
+    // column manipulators stay off std::cout, which the search threads share.
+    std::ostringstream out;
+
+    out << "=== trace ===\n";
+    out << "phase_mg         : " << trace.phase_mg << " /256\n";
+    out << "additional_score : " << trace.additional_score
+              << " cp  (material + mopup + KPK bonus, from White's POV)\n";
+    out << "material         : " << trace.material
+        << " cp  (within additional_score, from White's POV)\n";
+    out << "endgame_scale    : " << trace.endgame_scale
               << " /" << SCALE_NORMAL << "\n";
-    std::cout << "engine evaluate(): " << engine_score
+    out << "engine evaluate(): " << engine_score
               << " cp  (from side-to-move's POV)\n";
-    std::cout << "trace recons.    : " << trace_score
+    out << "trace recons.    : " << trace_score
               << " cp  (from side-to-move's POV)\n";
     if (engine_score == trace_score) {
-        std::cout << "fidelity         : OK (engine == trace)\n";
+        out << "fidelity         : OK (engine == trace)\n";
     } else {
-        std::cout << "fidelity         : *** MISMATCH ***  delta = "
+        out << "fidelity         : *** MISMATCH ***  delta = "
                   << (engine_score - trace_score)
                   << " cp -- the trace or the pawn cache has a bug\n";
     }
-    std::cout << "\n";
+    out << "\n";
 
-    std::cout << "non-zero coefficients, one line per (MG, EG) pair:\n"
+    out << "non-zero coefficients, one line per (MG, EG) pair:\n"
               << "[MG slot] group, table square or offset in the group: count\n";
 
-    // Column widths of the dump: 3 digits hold every slot index (NUM_WEIGHTS
-    // is below 1000); 15 characters the longest group name ("KNIGHT_OUTPOST"
-    // and "KING_SAFETY_V2" have 14) plus a space; 4 a square name ("e4") or
-    // the widest offset outside the piece-square tables ("+30").
-    constexpr int INDEX_W = 3;
-    constexpr int GROUP_W = 15;
+    // Column widths of the dump: 4 digits hold every slot index (NUM_WEIGHTS
+    // is below 10000); 16 characters the longest group name
+    // ("MOBILITY_KNIGHT" and "MOBILITY_BISHOP" have 15) plus a space; 4 a
+    // square name ("e4") or the widest offset outside the piece-square
+    // tables ("+54", in the queen's mobility table).
+    constexpr int INDEX_W = 4;
+    constexpr int GROUP_W = 16;
     constexpr int WHERE_W = 4;
-    static_assert(NUM_WEIGHTS <= 1000, "slot indices must fit INDEX_W digits");
+    static_assert(NUM_WEIGHTS <= 10000, "slot indices must fit INDEX_W digits");
 
     int nonzero_pairs = 0;
     for (int i = 0; i < NUM_WEIGHTS; i += 2) {
@@ -996,24 +1522,59 @@ void UCI::cmd_trace() {
 
         const WeightGroup& group  = WEIGHT_GROUPS[weight_group_of(i)];
         const int          offset = i - group.start;
-        std::cout << "  [" << std::setw(INDEX_W) << i << "] "
+        out << "  [" << std::setw(INDEX_W) << i << "] "
                   << std::left << std::setw(GROUP_W) << group.name << std::right << " ";
         // A piece-square group holds two slots per square, so the square of
         // an MG slot is its offset / 2.
         if (group.pst_piece != NO_PIECE_TYPE)
-            std::cout << std::left << std::setw(WHERE_W) << square_to_string(Square(offset / 2));
+            out << std::left << std::setw(WHERE_W) << square_to_string(Square(offset / 2));
         else
-            std::cout << std::left << std::setw(WHERE_W) << ("+" + std::to_string(offset));
-        std::cout << std::right << ": ";
+            out << std::left << std::setw(WHERE_W) << ("+" + std::to_string(offset));
+        out << std::right << ": ";
         if (mg == eg)
-            std::cout << mg << "\n";
+            out << mg << "\n";
         else
-            std::cout << "mg " << mg << ", eg " << eg << "\n";
+            out << "mg " << mg << ", eg " << eg << "\n";
         nonzero_pairs++;
     }
-    std::cout << "(" << nonzero_pairs << " non-zero pairs out of "
+    out << "(" << nonzero_pairs << " non-zero pairs out of "
               << NUM_WEIGHTS / 2 << ")\n";
-    std::cout.flush();
+
+    // Each king's counts of the KING_DANGER pairs, White's and Black's on
+    // one line: they enter the score through the transform, king by king.
+    out << "\nking danger counts, per king (KING_DANGER, through the transform):\n";
+    int danger_pairs = 0;
+    for (int p = 0; p < KING_DANGER_SLOTS / 2; p++) {
+        const int white = trace.king_danger[WHITE][p];
+        const int black = trace.king_danger[BLACK][p];
+        if (white == 0 && black == 0) continue;
+        const int slot = KING_DANGER_START + 2 * p;
+        out << "  [" << std::setw(INDEX_W) << slot << "] "
+                  << std::left << std::setw(GROUP_W) << "KING_DANGER" << std::right << " "
+                  << std::left << std::setw(WHERE_W) << ("+" + std::to_string(2 * p))
+                  << std::right << ": White " << white << ", Black " << black << "\n";
+        danger_pairs++;
+    }
+    if (danger_pairs == 0)
+        out << "  (neither king: fewer than two enemy pieces reach either zone,"
+               " an enemy queen counting as one)\n";
+
+    // The position's counts of the COMPLEXITY pairs: they enter the score
+    // through the transform, on the endgame pole. Its constant counts 1 in
+    // every position, so the list is never empty.
+    out << "\ncomplexity counts, for the position (COMPLEXITY, through the"
+           " transform):\n";
+    for (int p = 0; p < COMPLEXITY_SLOTS / 2; p++) {
+        const int count = trace.complexity[p];
+        if (count == 0) continue;
+        const int slot = COMPLEXITY_START + 2 * p;
+        out << "  [" << std::setw(INDEX_W) << slot << "] "
+            << std::left << std::setw(GROUP_W) << "COMPLEXITY" << std::right
+            << " " << std::left << std::setw(WHERE_W)
+            << ("+" + std::to_string(2 * p)) << std::right << ": " << count
+            << "\n";
+    }
+    std::cout << out.str() << std::flush;
 }
 
 // =============================================================================
@@ -1025,32 +1586,48 @@ void UCI::cmd_trace() {
 // Recursively counts leaf nodes to exactly the given depth without evaluating.
 // A single wrong node count at any depth indicates a movegen or make/unmake bug.
 //
-// Bulk-counting optimization at depth 1: count legal moves directly without
-// making each one, avoiding an extra make/unmake per leaf node.
+// Legality is tested the way the search tests it (movegen.h): the move is
+// made, the mover's king must not be attacked, and the move is unmade.
+// Board::is_legal() gives the same answer on a copy of the whole board --
+// 33 KB for every move tested --, which made the count many times slower.
+// At depth 1 every legal move is a leaf: it is counted as soon as it is
+// known to be legal, with no further call.
 //
 // Known correct values from the starting position:
 //   depth 1:         20       depth 4:    197,281
 //   depth 2:        400       depth 5:  4,865,609
 //   depth 3:      8,902       depth 6: 119,060,324
 
+// The deepest perft the command accepts: MAX_PLY - 1, the bound of
+// "go depth" and of the bench's depth. perft() recurses once per ply with a
+// move list of about 1 KB in each frame, and unmakes its moves through the
+// board's history window, which keeps a line of that length whole (board.h).
+// No perft that deep can finish; the bound is what lets the depth be read
+// as a count.
+static constexpr int PERFT_MAX_DEPTH = MAX_PLY - 1;
+
+// True if the move just made on 'board' was legal: the side that made it
+// did not leave its own king attacked. make_move() has already flipped the
+// side to move, so the mover's king is the king of ~side_to_move, and the
+// side to move is the one that would capture it.
+static bool mover_king_safe(const Board& board) {
+    return !board.is_attacked(board.king_square(~board.side_to_move),
+                              board.side_to_move);
+}
+
 static uint64_t perft(Board& board, int depth) {
+    // Pseudo-legal moves: some may leave the mover's king in check.
     MoveList moves;
     generate_all_moves(board, moves);
 
-    if (depth == 1) {
-        // Bulk-count: avoid make/unmake at the leaf level
-        uint64_t count = 0;
-        for (int i = 0; i < moves.count; i++)
-            if (board.is_legal(moves.moves[i])) count++;
-        return count;
-    }
-
     uint64_t nodes = 0;
     for (int i = 0; i < moves.count; i++) {
-        Move m = moves.moves[i];
-        if (!board.is_legal(m)) continue;
+        const Move m = moves.moves[i];
         board.make_move(m);
-        nodes += perft(board, depth - 1);
+        // A legal move is one leaf at depth 1, and the root of a subtree of
+        // depth - 1 otherwise; an illegal one counts nothing.
+        if (mover_king_safe(board))
+            nodes += (depth == 1) ? 1 : perft(board, depth - 1);
         board.unmake_move(m);
     }
     return nodes;
@@ -1060,25 +1637,27 @@ void UCI::cmd_perft(std::istringstream& ss) {
     std::string token;
     ss >> token;
 
-    bool divide = false;
-    int  depth  = 0;
-
-    if (token == "divide") {
-        divide = true;
-        if (!(ss >> depth)) { std::cout << "perft divide: missing depth\n" << std::flush; return; }
-    } else {
-        // Parse manually -- exceptions are disabled in release builds (-fno-exceptions)
-        bool valid = !token.empty();
-        for (char c : token) if (c < '0' || c > '9') { valid = false; break; }
-        if (!valid) { std::cout << "perft: invalid depth\n" << std::flush; return; }
-        depth = 0;
-        for (char c : token) depth = depth * 10 + (c - '0');
+    // "divide" and then the depth, or the depth alone.
+    const bool divide = (token == "divide");
+    if (divide) {
+        // Cleared first: operator>> leaves its target untouched when the
+        // line has no more words, and "divide" must not be read as a depth.
+        token.clear();
+        ss >> token;
     }
 
-    if (depth <= 0) {
-        std::cout << "perft: depth must be >= 1\n" << std::flush;
+    // The depth is read as the options' counts are (parse_option_count()):
+    // digits only, and saturating, so no number of digits overflows. Every
+    // text that is not a depth from 1 to PERFT_MAX_DEPTH -- none at all, a
+    // word, a sign, 0, a number too large -- gets the same message.
+    uint64_t count = 0;
+    if (!parse_option_count(token, uint64_t(PERFT_MAX_DEPTH), count)
+        || count < 1 || count > uint64_t(PERFT_MAX_DEPTH)) {
+        std::cout << "perft: invalid depth (1 to " << PERFT_MAX_DEPTH << ")\n"
+                  << std::flush;
         return;
     }
+    const int depth = int(count);
 
     // Operate on a copy -- the current position is not affected
     Board board = board_;
@@ -1087,25 +1666,23 @@ void UCI::cmd_perft(std::istringstream& ss) {
     uint64_t total = 0;
 
     if (divide) {
+        // One line per legal move of the position, in the order the
+        // generator produces them: the move and the leaves below it.
         MoveList moves;
         generate_all_moves(board, moves);
         for (int i = 0; i < moves.count; i++) {
-            Move m = moves.moves[i];
-            if (!board.is_legal(m)) continue;
+            const Move m = moves.moves[i];
             board.make_move(m);
-            uint64_t count = (depth == 1) ? 1 : perft(board, depth - 1);
+            const bool legal = mover_king_safe(board);
+            // As in perft(): one leaf at depth 1, the subtree's otherwise.
+            const uint64_t below = !legal     ? 0
+                                 : depth == 1 ? 1
+                                 :              perft(board, depth - 1);
             board.unmake_move(m);
-            total += count;
+            if (!legal) continue;
+            total += below;
 
-            // Print move in UCI format
-            Square from = from_sq(m), to = to_sq(m);
-            std::cout << char('a' + file_of(from)) << char('1' + rank_of(from))
-                      << char('a' + file_of(to))   << char('1' + rank_of(to));
-            if (move_type(m) == PROMOTION) {
-                const char promo[] = "nbrq";
-                std::cout << promo[promotion_type(m) - KNIGHT];
-            }
-            std::cout << ": " << count << "\n";
+            std::cout << board.move_to_uci(m) << ": " << below << "\n";
         }
     } else {
         total = perft(board, depth);
@@ -1129,7 +1706,7 @@ void UCI::cmd_perft(std::istringstream& ss) {
 //         bench verbose
 //         bench threads <N>
 //
-// Searches a fixed set of 10 positions at the given depth (default 18) and
+// Searches a fixed set of 10 positions at the given depth (default 25) and
 // reports per-position node counts and a total NPS figure. Each position is
 // chosen to stress one specific engine feature (see labels below).
 //
@@ -1220,13 +1797,17 @@ protected:
     int overflow(int c) override { return c; }
 };
 
-void UCI::cmd_bench(std::istringstream& ss) {
+bool UCI::cmd_bench(std::istringstream& ss) {
     // Options in any order: "verbose", the depth and the threads. The depth
     // and the threads go by keyword ("depth N", "threads N") or as plain
     // numbers: a plain number is the depth if no depth was given yet, else
     // the threads if they were not given yet.
     // Examples: bench, bench 20, bench 25 4, bench verbose 20,
     //           bench depth 20, bench threads 4, bench depth 20 threads 8
+    //
+    // Returns whether the bench ran: an option that is refused is reported,
+    // nothing is searched, and the answer is false -- which the command-line
+    // bench turns into its exit code (main.cpp).
     int  depth         = BENCH_DEFAULT_DEPTH;
     int  threads       = 1;
     bool depth_given   = false;
@@ -1265,12 +1846,12 @@ void UCI::cmd_bench(std::istringstream& ss) {
                     number = false;
             if (!number) {
                 std::cout << "bench: unknown option '" << token << "'\n" << std::flush;
-                return;
+                return false;
             }
             if (depth_given && threads_given) {
                 std::cout << "bench: too many numbers (the depth, then the threads)\n"
                           << std::flush;
-                return;
+                return false;
             }
             is_depth = !depth_given;
             value    = token;
@@ -1280,14 +1861,14 @@ void UCI::cmd_bench(std::istringstream& ss) {
             if (!read_count(value, MAX_PLY - 1, depth)) {
                 std::cout << "bench: invalid depth (1 to " << MAX_PLY - 1 << ")\n"
                           << std::flush;
-                return;
+                return false;
             }
             depth_given = true;
         } else {
             if (!read_count(value, THREADS_MAX, threads)) {
                 std::cout << "bench: invalid threads (1 to " << THREADS_MAX
                           << ")\n" << std::flush;
-                return;
+                return false;
             }
             threads_given = true;
         }
@@ -1416,6 +1997,7 @@ void UCI::cmd_bench(std::istringstream& ss) {
     if (threads > session_threads)
         Searcher.set_threads(session_threads);
     TT.resize(session_hash_mb, /*silent=*/true);
+    return true;
 }
 
 #ifdef FACON_DEBUG
@@ -1469,9 +2051,11 @@ void UCI::cmd_profile() {
 //
 // One line per kind: the decisions verified, out of all those it took;
 // how many were wrong; and the mean depth of the verified ones. A record
-// whose search answers without searching (a single legal move) is skipped
-// and counted apart. The record keeps no game history, so the new search
-// cannot see a repetition the original one saw.
+// whose position has a single legal move is skipped and counted apart: the
+// search plays such a move after an iteration at depth 1, for its score,
+// not at the record's depth (search.cpp go()), and a single move the
+// tablebases keep without any search. The record keeps no game history, so
+// the new search cannot see a repetition the original one saw.
 //
 // The log is reset afterwards: the new searches have filled it with
 // decisions of their own. They also count in the search profile, like any
@@ -1508,9 +2092,11 @@ void UCI::cmd_precision() {
         uint64_t depth_sum = 0;
         for (const PruneLog::Record& record : log.records[kind]) {
             // The FEN comes from get_fen(), so set_fen() accepts it; a
-            // record it rejected would be skipped like the others.
+            // record it rejected would be skipped like the others. It is
+            // read under the rules of Chess960, which take the castling of
+            // any game's position: a standard game's comes out the same.
             Board board;
-            if (!board.set_fen(record.fen)) {
+            if (!board.set_fen(record.fen, nullptr, true)) {
                 skipped++;
                 continue;
             }
@@ -1522,10 +2108,26 @@ void UCI::cmd_precision() {
 
             Score score;
             if (record.depth > 0) {
+                // A single legal move: searched to depth 1 only (the comment
+                // above), so skipped. The moves are counted with the board's
+                // own legality test, Board::is_legal(), which copies the
+                // board: a cold path, once per record.
+                MoveList moves;
+                generate_all_moves(board, moves);
+                int legal = 0;
+                for (int i = 0; i < moves.count; i++)
+                    if (board.is_legal(moves.moves[i])) legal++;
+                if (legal == 1) {
+                    skipped++;
+                    continue;
+                }
+
                 std::cout.rdbuf(&null_buf);
                 const SearchResult result = Searcher.search(board, 1);
                 std::cout.rdbuf(orig_buf);
 
+                // Depth 0: a single move the tablebases keep, played without
+                // a search.
                 if (result.depth == 0) {
                     skipped++;
                     continue;
@@ -1580,11 +2182,13 @@ void UCI::cmd_precision() {
 // Wraps cmd_bench() so that main.cpp can dispatch "bench" from the command
 // line without having to construct an istringstream itself or expose the
 // private command handler. The args string is parsed the same way as the
-// argument to a UCI "bench" command (e.g. "verbose depth 22").
+// argument to a UCI "bench" command (e.g. "verbose depth 22"). Returns what
+// cmd_bench() returns: whether the bench ran, false when it refused an
+// option.
 
-void UCI::run_bench(const std::string& args) {
+bool UCI::run_bench(const std::string& args) {
     std::istringstream ss(args);
-    cmd_bench(ss);
+    return cmd_bench(ss);
 }
 
 
@@ -1620,6 +2224,7 @@ void UCI::loop() {
         else if (token == "position")   cmd_position(ss);
         else if (token == "go")         cmd_go(ss);
         else if (token == "stop")       cmd_stop();
+        else if (token == "ponderhit")  cmd_ponderhit();
         else if (token == "setoption")  cmd_setoption(ss);
         else if (token == "d")          cmd_display();
         else if (token == "eval")       cmd_eval();
@@ -1629,6 +2234,9 @@ void UCI::loop() {
 #ifdef FACON_DEBUG
         else if (token == "profile")    cmd_profile();
         else if (token == "precision")  cmd_precision();
+#endif
+#ifdef FACON_TUNE
+        else if (token == "spsa")       cmd_spsa();
 #endif
         else if (token == "quit")       break;  // search stopped and waited for below
 

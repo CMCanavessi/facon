@@ -1,6 +1,14 @@
 // =============================================================================
-// Last modified: 2026-10-23 08:48
+// Last modified: 2026-11-12 13:50
 // tt.cpp -- Transposition Table implementation
+//
+// Facon 1.0 -- Oxido
+//   - Initial implementation: resize() (the table rounded down to a power of
+//     two entries, indexed with a bit mask), clear(), store() -- always
+//     replacing the slot's entry, and keeping the stored move when the new
+//     result has none for the same position --, probe() with the full hash
+//     verified, probe_move() and hashfull() (a sample of the first 1000
+//     entries).
 //
 // Facon 1.4 -- Hoja
 //   - Depth-preferred replacement: store() now refuses to overwrite a deeper
@@ -87,6 +95,10 @@
 //     cleared instead; clear_part() zeroes one thread's part, in whole 2 MB
 //     blocks, and clear_done() completes the clear. clear() keeps clearing
 //     everything at once.
+//
+// Facon 1.9 -- Vaina
+//   - Header only: the 1.0 section, which this file lacked, added. The code
+//     is unchanged.
 // =============================================================================
 
 #include "tt.h"

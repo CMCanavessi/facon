@@ -1,5 +1,5 @@
 // =============================================================================
-// Last modified: 2026-10-09 08:12
+// Last modified: 2026-11-12 13:50
 // movegen.h -- Move generation
 //
 // Generates pseudo-legal moves for a given position.
@@ -42,9 +42,10 @@
 //       board.unmake_move(m);
 //   }
 //
-// Usage in cold paths (perft, move parsing, SAN disambiguation):
+// Usage in cold paths (move parsing, SAN disambiguation):
 //   generate_all_moves() and board.is_legal(m) are fine -- the Board copy
-//   cost is acceptable when not in the hot loop.
+//   cost is acceptable when not in the hot loop. perft is not one of them:
+//   it tests millions of moves, and does it the search's way.
 //
 // Facon 1.0 -- Oxido
 //   - Initial implementation: MoveList struct (fixed 256-move array, no heap
@@ -94,6 +95,12 @@
 //     check when they leave their line -- and each move then costs a few
 //     bit operations. Exact for every legal move: direct and discovered
 //     checks, promotions, en passant and castling.
+//
+// Facon 1.9 -- Vaina
+//   - Comments only. generate_all_moves() lists every user it has: the test
+//     for a legal move at the 50-move limit and the tablebases' ranking of
+//     the root were missing. The note on legality in cold paths no longer
+//     names perft, which tests it as the search does (uci.cpp).
 // =============================================================================
 
 #pragma once
@@ -272,7 +279,10 @@ inline bool gives_check(const Board& board, const CheckInfo& ci, Move m) {
 
 // Every pseudo-legal move of the side to move: the three stages in order
 // (captures, quiets, underpromotions). Used by perft, move parsing, SAN
-// disambiguation and the root move count -- not by the search's move loop.
+// (disambiguation and the mate test), the root's move count and fallback
+// move, the test for a legal move at the 50-move limit (has_legal_move(),
+// search.cpp) and the tablebases' ranking of the root (syzygy.cpp) -- not by
+// the search's move loop.
 void generate_all_moves(const Board& board, MoveList& moves);
 
 // True when m is one of the moves generate_all_moves() produces in this

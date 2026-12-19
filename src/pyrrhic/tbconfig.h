@@ -1,13 +1,14 @@
 // =============================================================================
-// Last modified: 2026-10-28 11:45
+// Last modified: 2026-11-12 13:50
 // tbconfig.h -- Pyrrhic's configuration for Facon
 //
 // Pyrrhic asks the engine that hosts it for a few bitboard helpers through
 // the macros below, and each engine writes this file for itself: Pyrrhic
 // ships it with another engine's definitions as an example. These are
 // Facon's, on its own functions (bitboard.h). Every other file of this
-// folder is Pyrrhic as published (LICENSE, PROJECT_RULES.md); Pyrrhic's
-// notice for this file follows this header.
+// folder is Pyrrhic as published, kept apart from Facon's own code, under
+// its own license (LICENSE); Pyrrhic's notice for this file follows this
+// header.
 //
 // Pyrrhic numbers the squares as Facon does, A1 = 0 to H8 = 63, so a square
 // passes through as it is. The colors differ: Pyrrhic's white is 1
@@ -19,6 +20,11 @@
 //
 // Facon 1.8 -- Cabo
 //   - Initial implementation.
+//
+// Facon 1.9 -- Vaina
+//   - Header: the note on the folder's other files says how they are kept
+//     (apart from Facon's own code, under Pyrrhic's own license) and refers
+//     to LICENSE alone. The macros are unchanged.
 // =============================================================================
 
 /*

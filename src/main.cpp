@@ -1,5 +1,5 @@
 // =============================================================================
-// Last modified: 2026-10-28 11:45
+// Last modified: 2026-11-26 11:05
 // main.cpp -- Facon Chess Engine entry point
 //
 // Initializes all subsystems and enters the UCI loop, or runs a single
@@ -58,11 +58,22 @@
 //   - The Syzygy tablebases loaded with "setoption name SyzygyPath"
 //     (syzygy.h) are released after the search threads end
 //     (Syzygy::release()). The command-line bench never loads any.
+//
+// Facon 1.9 -- Vaina
+//   - The command-line bench exits with code 1 when it refuses one of its
+//     options (an unknown word, a depth or a thread count out of range) and
+//     searches nothing; it used to exit with 0, as after a bench that ran,
+//     so a script could not tell the two apart.
+//   - Comment correction: the UCI loop returns on "quit" and also when the
+//     input ends.
+//   - KPK::init() after init_bitboards(): the king and pawn against king
+//     bitbase (kpk.h), which the evaluation reads, worked out at startup.
 // =============================================================================
 
 #include "version.h"
 #include "bitboard.h"
 #include "board.h"
+#include "kpk.h"
 #include "search.h"
 #include "syzygy.h"
 #include "tt.h"
@@ -127,6 +138,10 @@ int main(int argc, char** argv) {
     // Must be called before any move generation or board operations.
     init_bitboards();
 
+    // Work out the king and pawn against king bitbase (kpk.h). It reads the
+    // attack tables above; the evaluation reads it.
+    KPK::init();
+
     // Initialize Zobrist hash keys.
     // Must be called before any board is set up.
     Zobrist::init();
@@ -158,13 +173,16 @@ int main(int argc, char** argv) {
             if (i > 2) args += " ";
             args += argv[i];
         }
-        Uci.run_bench(args);
+        // false: the bench refused an option, said so and searched nothing.
+        // The exit code tells a script or an automated run, which reads no
+        // output, that there is no result.
+        const bool bench_ran = Uci.run_bench(args);
         Searcher.shutdown();
-        return 0;
+        return bench_ran ? 0 : 1;
     }
 
     // Enter the UCI command loop.
-    // Blocks here until the "quit" command is received.
+    // Blocks here until the "quit" command is received or the input ends.
     Uci.loop();
 
     // The search threads end here, idle -- the loop stopped any search

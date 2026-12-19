@@ -1,5 +1,5 @@
 // =============================================================================
-// Last modified: 2026-10-28 17:15
+// Last modified: 2026-12-08 12:36
 // syzygy.cpp -- Syzygy endgame tablebases (see syzygy.h)
 //
 // Facon 1.8 -- Cabo
@@ -7,12 +7,28 @@
 //   - rank_root(): the root's moves ranked by the DTZ tables, or by the WDL
 //     tables when a DTZ table is missing, and the moves of the best rank
 //     kept in Facon's encoding.
+//
+// Facon 1.9 -- Vaina
+//   - load() drops the separators at the end of the path before handing it
+//     to Pyrrhic. tb_init() counts one folder too many for a list that ends
+//     in a separator, and then reads past the end of its copy of the text
+//     looking for that folder's name: "setoption name SyzygyPath value
+//     /tables:" -- or a value of separators alone -- made it read memory
+//     that was not its own. The lines the option prints are the same: a
+//     value of separators alone names no folder and says "no tables found".
+//   - rank_root() takes the moves the search may play -- those of "go
+//     searchmoves", or every legal move -- and ranks only those against
+//     each other: the best rank is the best of theirs, and the moves kept
+//     are theirs. Every ranked move is put in Facon's encoding first, to be
+//     checked against them, and a move the two move generators disagree on
+//     -- any of them now, only one of the best rank before -- leaves the
+//     root unranked.
 // =============================================================================
 
 #include "syzygy.h"
 #include "movegen.h"  // MoveList, generate_all_moves() -- the root's moves in Facon's encoding
 #include "pyrrhic/tbprobe.h"
-#include <algorithm>  // std::max() -- the best rank; std::min() -- the clock
+#include <algorithm>  // std::max(), std::min(), std::find() -- rank_root()
 #include <cassert>
 #include <iostream>
 
@@ -68,20 +84,42 @@ Move facon_move(const Board& board, const MoveList& moves, PyrrhicMove pm) {
     return MOVE_NONE;
 }
 
+// The character that separates the folders of a path list, as Pyrrhic reads
+// it (SEP_CHAR in tbprobe.c, which its headers do not export): ';' on
+// Windows, where ':' belongs to a drive's name, and ':' everywhere else.
+#ifdef _WIN32
+constexpr char FOLDER_SEPARATOR = ';';
+#else
+constexpr char FOLDER_SEPARATOR = ':';
+#endif
+
 } // namespace
 
 int probe_depth = PROBE_DEPTH_DEFAULT;
 int probe_limit = PROBE_LIMIT_DEFAULT;
 
 void load(const std::string& path) {
+    // The folders as tb_init() gets them: 'path' without the separators at
+    // its end, which name no folder. tb_init() takes the end of the text
+    // after a last separator for one more folder, and then looks for its
+    // name past the end of its own copy of the text -- memory that is not
+    // its own to read. Separators at the start of the list, and repeated
+    // ones between two folders, it skips by itself.
+    std::string folders = path;
+    while (!folders.empty() && folders.back() == FOLDER_SEPARATOR)
+        folders.pop_back();
+
     // tb_init() releases the tables loaded before, then looks for every
-    // table in the folders of 'path' -- none for "" and "<empty>" -- and
+    // table in the folders it is given -- none for "" and "<empty>" -- and
     // counts what it found (TB_LARGEST, TB_NUM_WDL, TB_NUM_DTZ). Here it
     // only checks that each file is there, with a plausible size; the
     // search's first probe of a table maps its file into memory and checks
     // its header.
-    tb_init(path.c_str());
+    tb_init(folders.c_str());
 
+    // The line goes by the value as it came: "off" only for the two values
+    // that ask for it. A value of separators alone names no folder, so
+    // nothing is loaded and it says "no tables found".
     if (path.empty() || path == "<empty>")
         std::cout << "info string Syzygy: off\n" << std::flush;
     else if (TB_LARGEST == 0)
@@ -125,7 +163,8 @@ Wdl probe_wdl(const Board& board) {
     }
 }
 
-bool rank_root(const Board& board, RootRanking& ranking) {
+bool rank_root(const Board& board, const Move* allowed, int allowed_count,
+               RootRanking& ranking) {
     assert(board.castling_rights == 0);
     ranking.ranked = false;
     ranking.count  = 0;
@@ -165,22 +204,42 @@ bool rank_root(const Board& board, RootRanking& ranking) {
     if (results.size == 0)
         return false;
 
-    // The best rank, and its moves in Facon's encoding.
-    int best = results.moves[0].tbRank;
-    for (unsigned i = 1; i < results.size; i++)
-        best = std::max(best, int(results.moves[i].tbRank));
+    // The moves the search may play (syzygy.h): those of 'allowed', or
+    // every legal move when it names none.
+    auto may_play = [allowed, allowed_count](Move m) {
+        return allowed_count == 0
+            || std::find(allowed, allowed + allowed_count, m)
+               != allowed + allowed_count;
+    };
 
+    // Every ranked move in Facon's encoding, and the best rank among the
+    // moves the search may play.
     MoveList moves;
     generate_all_moves(board, moves);
+    Move encoded[TB_MAX_MOVES];
+    int  best  = 0;
+    bool found = false;
     for (unsigned i = 0; i < results.size; i++) {
-        if (results.moves[i].tbRank != best)
-            continue;
-        const Move m = facon_move(board, moves, results.moves[i].move);
+        encoded[i] = facon_move(board, moves, results.moves[i].move);
         // Nothing ranked rather than a move left out: never, while the two
         // move generators agree.
-        if (m == MOVE_NONE)
+        if (encoded[i] == MOVE_NONE)
             return false;
-        ranking.moves[ranking.count++] = m;
+        if (!may_play(encoded[i]))
+            continue;
+        const int rank = int(results.moves[i].tbRank);
+        best  = found ? std::max(best, rank) : rank;
+        found = true;
+    }
+    // None of them may be played: never, as the moves allowed are legal
+    // moves of the root, and the tables ranked every one.
+    if (!found)
+        return false;
+
+    // The moves the search keeps to: those of the best rank it may play.
+    for (unsigned i = 0; i < results.size; i++) {
+        if (int(results.moves[i].tbRank) == best && may_play(encoded[i]))
+            ranking.moves[ranking.count++] = encoded[i];
     }
 
     ranking.legal  = int(results.size);

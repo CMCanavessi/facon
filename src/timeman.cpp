@@ -1,6 +1,14 @@
 // =============================================================================
-// Last modified: 2026-10-23 08:48
+// Last modified: 2026-12-08 12:36
 // timeman.cpp -- Time management implementation
+//
+// Facon 1.0 -- Oxido
+//   - Initial implementation: start() computes one fixed time budget for the
+//     move -- the remaining time over an assumed 30 moves to go, plus three
+//     quarters of the increment, times a safety factor, and never more than
+//     half the remaining time; a fixed movetime, an infinite search and a
+//     search without a clock apart --, elapsed_ms(), should_stop() and
+//     reset().
 //
 // Facon 1.1 -- Herrumbre
 //   Replaced the single fixed time budget with a soft/hard limit model.
@@ -67,6 +75,49 @@
 //   - Comment of start(): it runs on the search's main thread, and the
 //     search is handed to it (search.h) rather than launched on a thread of
 //     its own.
+//
+// Facon 1.9 -- Vaina
+//   - format_time() is no longer private to this file (timeman.h declares
+//     it): the search formats the times of its info strings with it instead
+//     of with copies of its body. Its output is the same.
+//   - Header: the 1.0 section, which this file lacked, added.
+//   - Comment correction: a single legal move does not reach reduce_time()
+//     because its search ends at depth 1; the search no longer returns
+//     before the iterative deepening loop for it.
+//   - The move overhead is the "Move Overhead" option (move_overhead,
+//     timeman.h), in place of the constant OVERHEAD_MS; its default is the
+//     same 100 ms.
+//   - A fixed movetime searches the requested time less the move overhead,
+//     and at least half of it, with no grace before the limit. It searched
+//     0.9 x M - 100 ms: 1 ms for 100 ms.
+//   - movestogo, a repeating control: the soft limit is MTG_SOFT_FACTOR, 0.7,
+//     of the remaining time over the moves to go, with three quarters of the
+//     increment, the search's extensions acting on it; the hard limit keeps
+//     the proportion to the soft one of sudden death, within SAFETY_FACTOR
+//     of the remaining time, half an even share for each later move before
+//     the control, and what those moves need on a clock nearly spent. The
+//     2/5 cap left most of the clock unused at the control with a few moves
+//     to go; the complex position path, whose half of the clock could take
+//     most of the period, does not apply.
+//   - should_stop(): the grace before the hard limit is at most half the
+//     limit. With a limit of 100 ms or less the grace took all of it, and
+//     the last 1.5 s of a game without increment went at 2 ms a move.
+//   - extend_time(): the complex position path's ceiling is set by start()
+//     (complex_limit_ms_); without a clock there is none, where it was 0.
+//   - accumulated_ext_ removed: it was written and never read.
+//   - Comments: STOP_GRACE_MS's, which named OVERHEAD_MS, the fixed
+//     movetime's and the empty clock's.
+//   - Pondering ("go ponder", timeman.h): start() computes the limits as
+//     for any "go" with a clock, and its report says "pondering".
+//     should_stop() stops nothing on time while pondering; at its first
+//     check after "ponderhit" it stops a search past its hard limit, one
+//     whose soft limit soft_stop() found reached while pondering, or one
+//     with a single move to play, and says why. soft_stop() returns false
+//     while pondering and keeps a soft limit reached for "ponderhit".
+//     reset() clears the new fields.
+//   - start(): without a clock, a mate search ("go mate", mate_limit) has
+//     no time limit, as a search limited by depth or nodes; a "go mate"
+//     alone fell into the 600/1000 ms fallback. reset() clears mate_limit.
 // =============================================================================
 
 #include "timeman.h"
@@ -99,15 +150,27 @@ constexpr double HARD_FACTOR = 2.0;
 // latency + OS scheduling jitter, especially at low clock times.
 constexpr double SAFETY_FACTOR = 0.90;
 
-// Fixed overhead deducted from the remaining clock before all calculations.
-// Accounts for move transmission time, GUI round-trip, and OS scheduling
-// jitter. Applied upfront so every limit derived from remaining is safe.
-// 100ms is conservative -- typical UCI round-trip is 10-50ms.
-constexpr int OVERHEAD_MS = 100;
+// With movestogo, the soft limit's share of the remaining time over the
+// moves to go. A search goes past its soft limit by the iteration it is in
+// when the limit arrives: at about 3 s a move, by half again on average.
+// At 0.9 a period's first moves took that much more than an even share and
+// its last ones paid for it -- at 40 moves in 2 minutes, a third of the
+// period on its first 10 moves and the last 5 down to a few seconds. At
+// 0.7 the period comes out about even there; at longer controls, where the
+// search goes less past the limit, it leans toward the later moves, which
+// is the safe side: a move left without time costs more than a little less
+// on the early ones.
+constexpr double MTG_SOFT_FACTOR = 0.7;
 
-// Grace buffer in should_stop(): stop OVERHEAD_MS before the hard limit.
-// Ensures the engine stops and sends bestmove before the GUI clock expires,
-// even if the last node batch takes longer than expected.
+// The move overhead -- the time a move takes to reach the GUI -- is the
+// "Move Overhead" option (move_overhead, timeman.h): deducted from the
+// remaining clock before all calculations, so that every limit derived from
+// it is safe.
+
+// Grace in should_stop(): with a clock, the search stops STOP_GRACE_MS
+// before the hard limit -- or at half the limit, when the limit is shorter
+// than twice that --, so that it sends bestmove before the GUI clock
+// expires even if the last node batch takes longer than expected.
 constexpr int STOP_GRACE_MS = 100;
 
 // Minimum time budget per move in milliseconds.
@@ -118,8 +181,9 @@ constexpr int MIN_TIME_MS = 10;
 // =============================================================================
 
 // Format milliseconds as h:mm:ss,ms for readability at long time controls.
-// Pure integer arithmetic -- no floating point, no allocations.
-static void format_time(char* buf, size_t sz, int64_t ms) {
+// Pure integer arithmetic -- no floating point, no allocations. Declared in
+// timeman.h: the search formats the times of its own info strings with it.
+void format_time(char* buf, size_t sz, int64_t ms) {
     int64_t s   = (ms / 1000) % 60;
     int64_t m   = (ms / 60000) % 60;
     int64_t h   =  ms / 3600000;
@@ -137,8 +201,7 @@ void TimeManager::start(Color side) {
     // search's main thread, and a "stop" may already have arrived. reset(),
     // on the UCI thread, clears it before the search is handed over.
     start_time        = Clock::now();
-    accumulated_ext_  = 1.0;
-    raw_remaining_ms_ = (side == WHITE) ? time_white : time_black;
+    complex_limit_ms_ = 0;  // set below, with a clock
 
     // Infinite search: allocate an arbitrarily large time budget.
     // The search will only stop when an explicit "stop" command arrives.
@@ -148,11 +211,16 @@ void TimeManager::start(Color side) {
         return;
     }
 
-    // Fixed movetime: use exactly the requested duration minus safety margin.
-    // Soft and hard limits are the same -- no extensions allowed (enforced
-    // in extend_time(), reduce_time() and cancel_easy_move()).
+    // Fixed movetime: the requested duration less the move overhead -- the
+    // time the move takes to reach the GUI --, and never less than half of
+    // it, so that a short movetime still searches (with the default
+    // overhead, 50 ms of 100). should_stop() gives this mode no grace: the
+    // overhead already is the margin. Soft and hard limits are the same --
+    // no extensions allowed (enforced in extend_time(), reduce_time() and
+    // cancel_easy_move()).
     if (movetime > 0) {
-        soft_limit_ms = int64_t(double(movetime) * SAFETY_FACTOR);
+        soft_limit_ms = std::max<int64_t>(movetime - move_overhead,
+                                          movetime / 2);
         hard_limit_ms = soft_limit_ms;
         return;
     }
@@ -171,13 +239,14 @@ void TimeManager::start(Color side) {
     // rule Stockfish uses; zeros are what GUIs send when there is no
     // clock). A given clock at zero or below for the side to move is not
     // "no clock": the move is due now. It goes through the same path as
-    // any nearly empty clock -- with 0 ms (or 30 ms, or -50 ms) left:
-    //   remaining = max(raw - OVERHEAD_MS, MIN_TIME_MS) = 10 ms
+    // any nearly empty clock -- with 0 ms (or 30 ms, or -50 ms) left and the
+    // default move overhead:
+    //   remaining = max(raw - move_overhead, MIN_TIME_MS) = 10 ms
     //   soft = hard = 10 ms (the floors below)
-    //   should_stop(): elapsed >= hard - STOP_GRACE_MS = -90 ms, already
-    //   true, so the search stops at its first time check (every 2048
-    //   nodes, about 1 ms) and answers with the deepest completed
-    //   iteration -- about 3 ms in all, measured.
+    //   should_stop(): elapsed >= hard - grace, the grace half the limit
+    //   here: 5 ms, after which the search stops at its next time check
+    //   (every 2048 nodes, about 1 ms) and answers with the deepest
+    //   completed iteration.
     // The increment does not change this: it is credited after the move,
     // and with the clock at zero the move has to be made now. Before this
     // rule, a zero or negative own clock was read as "no clock" and got the
@@ -186,12 +255,15 @@ void TimeManager::start(Color side) {
     bool has_clock = (time_white != 0 || time_black != 0);
 
     if (!has_clock) {
-        if (depth_limit > 0 || node_limit > 0) {
-            // Depth- or node-limited search with no clock: behave like
-            // infinite. Setting infinite=true suppresses all TM output
+        if (depth_limit > 0 || node_limit > 0 || mate_limit > 0) {
+            // Depth-, node- or mate-limited search with no clock: behave
+            // like infinite. Setting infinite=true suppresses all TM output
             // (extend_time, reduce_time, start allocation report) and makes
-            // soft_stop() and should_stop() always return false. The depth
-            // or node limit in the search controls when to stop.
+            // soft_stop() and should_stop() always return false. The
+            // search's limit controls when to stop: its depth, its node
+            // count, or a mate found ("go mate"). A mate search with no
+            // other limit that finds none ends on "stop", or after the
+            // deepest iteration.
             infinite      = true;
             soft_limit_ms = 1 << 28;
             hard_limit_ms = 1 << 28;
@@ -204,37 +276,83 @@ void TimeManager::start(Color side) {
         return;
     }
 
-    // Subtract a fixed overhead before any calculation. This accounts for
-    // move transmission time, GUI round-trip latency, and OS scheduling
-    // jitter. All limits derived below are therefore safe even under load.
-    int64_t remaining = std::max<int64_t>(raw_remaining - OVERHEAD_MS, MIN_TIME_MS);
+    // Subtract the move overhead before any calculation: the time the move
+    // takes to reach the GUI. All limits derived below are therefore safe
+    // even under load.
+    int64_t remaining = std::max<int64_t>(raw_remaining - move_overhead,
+                                          MIN_TIME_MS);
 
-    // Base formula: spread remaining time over expected moves left,
-    // then add most of the increment (replenished each move).
-    // Use movestogo from the GUI if provided, otherwise fall back to the
-    // default assumption (MOVES_TO_GO = 25).
-    int64_t moves_left = (movestogo > 0) ? movestogo : MOVES_TO_GO;
-    int64_t base_time  = remaining / moves_left + increment * 3 / 4;
+    if (movestogo > 0) {
+        // A repeating control (40 moves in 15 minutes, and the like): the
+        // clock gets time again at the control, so the time left is for the
+        // moves before it. The soft limit is a move's share of it,
+        // MTG_SOFT_FACTOR of the remaining time over the moves to go, with
+        // three quarters of the increment, and the search's extensions act
+        // on it as on any soft limit; the share left unused comes back in
+        // the next moves' shares, so the period's time is spent, not kept.
+        int64_t moves_left = movestogo;
+        int64_t base_time  = remaining / moves_left + increment * 3 / 4;
+        soft_limit_ms = std::max<int64_t>(
+            int64_t(double(base_time) * MTG_SOFT_FACTOR), MIN_TIME_MS);
 
-    // Apply safety margin and floor.
-    base_time = int64_t(double(base_time) * SAFETY_FACTOR);
-    base_time = std::max<int64_t>(base_time, MIN_TIME_MS);
+        // The hard limit keeps the proportion to the soft one that sudden
+        // death gives it (HARD_FACTOR / SOFT_FACTOR, 10/3), within three
+        // caps: SAFETY_FACTOR of the remaining time, the last move before
+        // the control included; what leaves each later move before the
+        // control half of an even share -- (moves_left + 1) / (2 *
+        // moves_left) of the remaining time, which binds with 2 to 4 moves
+        // to go, where 10/3 of the soft limit would allow most of the
+        // clock --; and what is left once each later move has its overhead
+        // and MIN_TIME_MS, for a clock nearly spent. Neither the 2/5 cap of
+        // sudden death, which left most of the clock unused at the control
+        // with a few moves to go, nor the complex position path, whose half
+        // of the clock could take most of the period (extend_time()).
+        int64_t per_move  = move_overhead + MIN_TIME_MS;
+        int64_t reserve   = (moves_left - 1 > remaining / per_move)
+                          ? remaining : (moves_left - 1) * per_move;
+        int64_t keep_half = int64_t(double(remaining)
+                                    * double(moves_left + 1)
+                                    / double(2 * moves_left));
+        int64_t cap       = std::min<int64_t>(
+            {int64_t(double(remaining) * SAFETY_FACTOR), keep_half,
+             remaining - reserve});
+        hard_limit_ms = int64_t(double(soft_limit_ms) * HARD_FACTOR
+                                / SOFT_FACTOR);
+        hard_limit_ms = std::min<int64_t>(hard_limit_ms, cap);
+        hard_limit_ms = std::max<int64_t>(hard_limit_ms, MIN_TIME_MS);
+        soft_limit_ms = std::min<int64_t>(soft_limit_ms, hard_limit_ms);
+        complex_limit_ms_ = hard_limit_ms;
+    } else {
+        // Base formula: spread remaining time over the assumed moves left
+        // (MOVES_TO_GO = 25), then add most of the increment (replenished
+        // each move).
+        int64_t base_time = remaining / MOVES_TO_GO + increment * 3 / 4;
 
-    // Hard cap: never plan more than 2/5 of remaining time on a single move.
-    // Slightly more permissive than the old /3 cap -- allows deeper searches
-    // in endgames where the tree is narrow and depth rises fast.
-    base_time = std::min<int64_t>(base_time, remaining * 2 / 5);
+        // Apply safety margin and floor.
+        base_time = int64_t(double(base_time) * SAFETY_FACTOR);
+        base_time = std::max<int64_t>(base_time, MIN_TIME_MS);
 
-    // Soft limit: normal target, below base to leave room for extensions.
-    soft_limit_ms = int64_t(double(base_time) * SOFT_FACTOR);
-    soft_limit_ms = std::max<int64_t>(soft_limit_ms, MIN_TIME_MS);
+        // Hard cap: never plan more than 2/5 of remaining time on a single
+        // move. Slightly more permissive than the old /3 cap -- allows
+        // deeper searches in endgames where the tree is narrow and depth
+        // rises fast.
+        base_time = std::min<int64_t>(base_time, remaining * 2 / 5);
 
-    // Hard limit: absolute ceiling including extensions.
-    // Capped at 2/5 of remaining (matching base_time cap).
-    // Hard >= soft always.
-    hard_limit_ms = int64_t(double(base_time) * HARD_FACTOR);
-    hard_limit_ms = std::min<int64_t>(hard_limit_ms, remaining * 2 / 5);
-    hard_limit_ms = std::max<int64_t>(hard_limit_ms, soft_limit_ms);
+        // Soft limit: normal target, below base to leave room for
+        // extensions.
+        soft_limit_ms = int64_t(double(base_time) * SOFT_FACTOR);
+        soft_limit_ms = std::max<int64_t>(soft_limit_ms, MIN_TIME_MS);
+
+        // Hard limit: absolute ceiling including extensions.
+        // Capped at 2/5 of remaining (matching base_time cap).
+        // Hard >= soft always.
+        hard_limit_ms = int64_t(double(base_time) * HARD_FACTOR);
+        hard_limit_ms = std::min<int64_t>(hard_limit_ms, remaining * 2 / 5);
+        hard_limit_ms = std::max<int64_t>(hard_limit_ms, soft_limit_ms);
+
+        // The complex position path may go up to half the raw clock.
+        complex_limit_ms_ = raw_remaining / 2;
+    }
 
     char t_soft[32], t_hard[32];
     format_time(t_soft, sizeof(t_soft), soft_limit_ms);
@@ -245,8 +363,14 @@ void TimeManager::start(Color side) {
               << t_hard << " hard"
               << " (clock " << raw_remaining << "ms"
               << ", effective " << remaining << "ms"
-              << ", inc " << increment << "ms)\n"
-              << std::flush;
+              << ", inc " << increment << "ms";
+    if (movestogo > 0)
+        std::cout << ", movestogo " << movestogo;
+    // The limits of a search on the opponent's time, which nothing stops
+    // on time until "ponderhit" (timeman.h).
+    if (ponder)
+        std::cout << ", pondering";
+    std::cout << ")\n" << std::flush;
 }
 
 // =============================================================================
@@ -263,15 +387,51 @@ int64_t TimeManager::elapsed_ms() const {
 // =============================================================================
 // SHOULD STOP (hard limit)
 // =============================================================================
-// Called every 2048 nodes inside the search.
+// Called every 2048 nodes inside the search, on its main thread.
 // Returns true if the search must stop immediately.
 
-bool TimeManager::should_stop() const {
-    if (stop)     return true;   // External abort from UCI "stop" command
-    if (infinite) return false;  // Never stop on time during infinite search
-    // STOP_GRACE_MS before the hard limit: ensures bestmove is sent before
-    // the GUI clock expires, even if the last 2048-node batch is slow.
-    return elapsed_ms() >= hard_limit_ms - STOP_GRACE_MS;
+bool TimeManager::should_stop() {
+    if (stop)      return true;   // External abort from UCI "stop" command
+    if (infinite)  return false;  // Never stop on time during infinite search
+    // Pondering: nothing stops the search on time until "ponderhit" -- the
+    // opponent's clock runs, not ours (timeman.h).
+    if (pondering) return false;
+    // A grace before the hard limit, so that bestmove is sent before the GUI
+    // clock expires even if the last 2048-node batch is slow: STOP_GRACE_MS,
+    // or half the limit when the limit is shorter than twice that. A grace
+    // of the whole limit stopped the search at its first check: with 1.4 s
+    // left and no increment, it lasted 2 ms. A fixed movetime gets none: its
+    // limit already leaves out the move overhead.
+    int64_t grace = (movetime > 0)
+                  ? 0 : std::min<int64_t>(STOP_GRACE_MS, hard_limit_ms / 2);
+    const int64_t elapsed   = elapsed_ms();
+    const bool    past_hard = elapsed >= hard_limit_ms - grace;
+
+    // After "ponderhit", the limits count from "go ponder". A search the
+    // time manager would already have ended -- past its hard limit, or past
+    // its soft limit at the end of an iteration while it pondered
+    // (stop_on_ponderhit, soft_stop()) -- stops at once, and so does one
+    // with a single move to play (single_move); the first check after
+    // "ponderhit" says why. Any other goes on, under the same limits.
+    if (ponder && !ponderhit_seen_) {
+        ponderhit_seen_ = true;
+        char t_now[32];
+        format_time(t_now, sizeof(t_now), elapsed);
+        if (single_move) {
+            std::cout << "info string TM: ponderhit -- a single move,"
+                         " playing at once [" << t_now << "]\n"
+                      << std::flush;
+        } else if (stop_on_ponderhit || past_hard) {
+            char t_soft[32], t_hard[32];
+            format_time(t_soft, sizeof(t_soft), soft_limit_ms);
+            format_time(t_hard, sizeof(t_hard), hard_limit_ms);
+            std::cout << "info string TM: ponderhit -- time up while"
+                         " pondering (soft " << t_soft << " / hard "
+                      << t_hard << "), playing at once [" << t_now << "]\n"
+                      << std::flush;
+        }
+    }
+    return single_move || stop_on_ponderhit || past_hard;
 }
 
 // =============================================================================
@@ -281,10 +441,20 @@ bool TimeManager::should_stop() const {
 // Returns true if we have used enough time and should not start a new iteration.
 // Unlike should_stop(), this does not abort mid-iteration.
 
-bool TimeManager::soft_stop() const {
+bool TimeManager::soft_stop() {
     if (stop)     return true;
     if (infinite) return false;
-    return elapsed_ms() >= soft_limit_ms;
+    const bool time_up = elapsed_ms() >= soft_limit_ms;
+    // Pondering: the search goes on, deeper, until "ponderhit" or "stop".
+    // A soft limit reached here is kept: the time manager would have ended
+    // the search at this point, and should_stop() ends it at once when
+    // "ponderhit" arrives.
+    if (pondering) {
+        if (time_up)
+            stop_on_ponderhit = true;
+        return false;
+    }
+    return time_up;
 }
 
 // =============================================================================
@@ -297,12 +467,15 @@ bool TimeManager::soft_stop() const {
 //   soft = min(soft * factor, hard). The hard limit stays fixed.
 //   Message: "TM: extend xF (reason) -- soft OLD -> NEW (hard H, headroom R) [T]"
 //
-// Complex position path (depth >= EMERGENCY_DEPTH and new_soft > hard):
+// Complex position path (depth >= EMERGENCY_DEPTH and new_soft > hard, with
+// a ceiling above the hard limit):
 //   The position is genuinely deep AND unstable. Instead of capping soft at
-//   hard, we raise hard to match soft (cap: 50% of raw remaining clock).
-//   Both limits rise together on subsequent extensions. This is triggered by
-//   real instability -- stable positions at depth 25+ would have fired the
-//   easy-move reduction before reaching here.
+//   hard, we raise hard to match soft, up to complex_limit_ms_: half the raw
+//   remaining clock, set by start(). Both limits rise together on
+//   subsequent extensions. This is triggered by real instability -- stable
+//   positions at depth 25+ would have fired the easy-move reduction before
+//   reaching here. With movestogo the ceiling is the hard limit itself, and
+//   without a clock it is 0: neither takes this path.
 //   Message: "TM: extend xF (reason, complex position) -- soft OLD -> NEW /
 //             hard OLDH -> NEWH (absolute limit L, headroom R) [T]"
 
@@ -320,13 +493,13 @@ void TimeManager::extend_time(double factor, const char* reason, int depth) {
     if (factor <= 1.0) return;  // Use reduce_time() to shrink
 
     int64_t new_soft = int64_t(double(soft_limit_ms) * factor);
-    accumulated_ext_ *= factor;
 
-    if (depth >= EMERGENCY_DEPTH && new_soft > hard_limit_ms) {
+    if (depth >= EMERGENCY_DEPTH && new_soft > hard_limit_ms
+        && complex_limit_ms_ > hard_limit_ms) {
         // Complex position path: soft would exceed hard, so raise hard to match.
-        // Both are capped at 50% of raw remaining clock -- the absolute ceiling
-        // for any single move regardless of instability.
-        int64_t absolute_limit = raw_remaining_ms_ / 2;
+        // Both are capped at complex_limit_ms_, half the raw remaining clock --
+        // the absolute ceiling for any single move regardless of instability.
+        int64_t absolute_limit = complex_limit_ms_;
         new_soft               = std::min(new_soft, absolute_limit);
         int64_t old_soft       = soft_limit_ms;
         int64_t old_hard       = hard_limit_ms;
@@ -383,8 +556,9 @@ void TimeManager::extend_time(double factor, const char* reason, int depth) {
 //   - Winning mate found at root, once:   reduce_time(0.05, "mate found", true)
 //   - PV and score stable for 5+ iterations, once per further stable
 //     iteration (progressive):            reduce_time(EASY_REDUCE_FACTOR, "easy move")
-// A single legal move never gets here: the search returns before the
-// iterative deepening loop.
+// A single legal move never gets here: its search ends at depth 1, and a
+// single move the tablebases keep is played before the iterative deepening
+// loop (search.cpp go()).
 //
 // 'certain' marks a reduction that reflects a certain answer. With a fixed
 // movetime only those apply: a found mate may end the search early, a
@@ -422,8 +596,8 @@ void TimeManager::reduce_time(double factor, const char* reason, bool certain) {
 // Multiplies soft_limit by 1/reduce_factor (the reciprocal of whatever factor
 // was used in the easy-move reduce_time call). Capped at hard_limit.
 //
-// Critically, this does NOT touch accumulated_ext_. A restoration is not a
-// real extension -- it simply undoes the easy-move discount.
+// A restoration is not a real extension -- it simply undoes the easy-move
+// discount.
 //
 // With a fixed movetime no easy-move reduction was applied (reduce_time()
 // skips it), so there is nothing to cancel.
@@ -467,12 +641,18 @@ void TimeManager::reset() {
     movetime          = 0;
     depth_limit       = 0;
     node_limit        = 0;        // no "go nodes" limit
+    mate_limit        = 0;        // no "go mate" limit
     infinite          = false;
     wait_for_stop     = false;    // only "go infinite" sets it
+    ponder            = false;    // only "go ponder" sets these two
+    pondering         = false;
+    stop_on_ponderhit = false;
+    single_move       = false;
+    ponderhit_seen_   = false;
     movestogo         = 0;
+    move_overhead     = MOVE_OVERHEAD_DEFAULT;  // cmd_go() then sets the option
     soft_limit_ms     = 0;
     hard_limit_ms     = 0;
-    accumulated_ext_  = 1.0;
-    raw_remaining_ms_ = 0;
+    complex_limit_ms_ = 0;
     stop              = false;
 }

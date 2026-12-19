@@ -1,14 +1,14 @@
 // =============================================================================
-// Last modified: 2026-10-28 17:15
+// Last modified: 2026-12-08 12:36
 // syzygy.h -- Syzygy endgame tablebases
 //
 // The engine's side of the Syzygy tablebases: loading the tables from the
 // folders the SyzygyPath option names, asking them how a position ends with
 // best play -- won, drawn or lost for the side to move --, and ranking the
 // root's moves by what each keeps. The tables are read by Pyrrhic
-// (src/pyrrhic/), a library by another author under the MIT license, kept
-// apart from Facon's own code (PROJECT_RULES.md); this module is the only
-// part of the engine that calls it.
+// (src/pyrrhic/), a library by another author, kept apart from Facon's own
+// code, under its own license (MIT: src/pyrrhic/LICENSE); this module is
+// the only part of the engine that calls it.
 //
 // A table answers for a position with at most as many pieces as it holds,
 // kings included -- 3 to 7, a "man" each in the tables' own terms -- and no
@@ -24,6 +24,15 @@
 //     reads.
 //   - rank_root() and RootRanking: the root's moves ranked by the tables,
 //     DTZ or WDL, for the search to keep to the best.
+//
+// Facon 1.9 -- Vaina
+//   - Header: Pyrrhic is described by how it is kept -- apart from Facon's
+//     own code, under its own license -- with its LICENSE file as the
+//     reference.
+//   - Comment of load(): separators at the end of the path name no folder
+//     and are dropped (syzygy.cpp).
+//   - rank_root() takes the moves the search may play ("go searchmoves"),
+//     and ranks only those against each other.
 // =============================================================================
 
 #pragma once
@@ -55,7 +64,9 @@ extern int probe_limit;
 
 // Loads the tables of the folders in 'path' -- several separated by ':' on
 // Linux, ';' on Windows --, first releasing those loaded before; "" or
-// "<empty>" only releases them. Says what it found in one line:
+// "<empty>" only releases them. Separators at the end of 'path' name no
+// folder and are dropped, so a value made of separators alone loads nothing
+// ("no tables found"). Says what it found in one line:
 //   info string Syzygy: <n> WDL and <m> DTZ tables, up to <k> men
 //   info string Syzygy: no tables found
 //   info string Syzygy: off                    ("" or "<empty>")
@@ -88,8 +99,9 @@ enum class Wdl { LOSS, BLESSED_LOSS, DRAW, CURSED_WIN, WIN, FAILED };
 // probe.
 [[gnu::noinline]] Wdl probe_wdl(const Board& board);
 
-// The root's moves as the tables rank them: the moves of the best rank,
-// the ones the search keeps to, and what they are worth.
+// The root's moves as the tables rank them: the moves of the best rank
+// among those the search may play, the ones it keeps to, and what they are
+// worth.
 struct RootRanking {
     bool ranked = false;        // the tables ranked the root
     bool by_dtz = false;        // ranked with the DTZ tables (else the WDL)
@@ -110,6 +122,14 @@ struct RootRanking {
 // nearest best for a win and the farthest for a loss. The root must have
 // no castling rights. Returns false, ranking nothing, when a table the
 // moves need is missing or the root has no legal move.
-bool rank_root(const Board& board, RootRanking& ranking);
+//
+// The moves the search may play are the first allowed_count of 'allowed'
+// -- legal moves of the root, in Facon's encoding: those of "go
+// searchmoves" --, or every legal move when allowed_count is 0. Only they
+// are ranked against each other: the best rank is the best of theirs, and
+// the moves kept are theirs. The tables probe every legal move all the
+// same.
+bool rank_root(const Board& board, const Move* allowed, int allowed_count,
+               RootRanking& ranking);
 
 } // namespace Syzygy

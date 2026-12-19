@@ -1,5 +1,5 @@
 // =============================================================================
-// Last modified: 2026-10-16 15:24
+// Last modified: 2026-12-07 11:50
 // movepick.cpp -- Move pickers and static exchange evaluation
 //
 // The pickers (see movepick.h for the stages and the order they produce)
@@ -29,163 +29,183 @@
 //   - see() follows the exchange to its end. It used to stop as soon as one
 //     side was sure to come out ahead, which kept the sign -- all the
 //     pickers read -- but could leave the amount off by up to a piece.
+//
+// Facon 1.9 -- Vaina
+//   - see() becomes see_ge(): instead of the value of a capture's exchange,
+//     whether it reaches a threshold -- the question the pickers ask, with
+//     0. It follows the same exchange and answers as soon as the answer is
+//     settled, which for that question is exact, whatever the threshold:
+//     the same verdict for every capture, in fewer steps. Nothing used the
+//     value itself, so see() is gone.
+//   - usable_quiet() hands a castling move straight to is_pseudo_legal().
+//     In Chess960 the square the king lands on may hold its castling rook,
+//     and the test that turns a move to an occupied square away, which
+//     came first, would refuse a castling killer or countermove that is
+//     legal there.
 // =============================================================================
 
 #include "movepick.h"
 #include "eval.h"       // PIECE_VALUE -- the exchange values SEE and the
                         // good/bad capture test work with
-#include <algorithm>    // std::max -- SEE's backward propagation
 #include <utility>      // std::swap -- the lazy selection
 
 // =============================================================================
 // STATIC EXCHANGE EVALUATION (SEE)
 // =============================================================================
-// Evaluates a capture by simulating the full exchange sequence on the target
-// square. Returns the material gain (positive) or loss (negative) from the
-// perspective of the side making the initial capture.
+// see_ge() answers whether the capture sequence that move m starts on its
+// destination square gains the side making m at least `threshold`: both
+// sides recapture with their least valuable piece, and each is free to stop
+// when going on would cost it.
 //
-// Algorithm:
-//   1. Record the initial capture value in gain[0].
-//   2. Remove the moving piece from occupancy (may reveal x-ray attackers).
-//   3. Find the cheapest attacker of the defending side on the target square.
-//   4. gain[d] = value_of_piece_just_captured - gain[d-1]  (negamax-style).
-//   5. Remove attacker, recompute attackers, switch sides. Repeat until the
-//      side to capture has no legal recapture left.
-//   6. Propagate backwards: at each step, the side can choose NOT to recapture
-//      if it would make them worse off.
+// The balance after each capture. Write T0 for what the side making m (us)
+// has gained once m is played, T1 for the balance after the first
+// recapture, T2 after ours, and so on: each capture adds the value of the
+// piece it takes when it is ours and subtracts it when it is theirs. After
+// any capture, the side to answer recaptures only if that is better for it
+// than stopping, so the exchange is worth
 //
-// The sequence is followed to its end, every capture counted, so the value
-// is exact and not just its sign. Stopping as soon as one side is sure to
-// come out ahead would settle the sign but could leave the amount off by
-// up to a piece: a queen that takes a pawn defended by a knight, with a
-// pawn of its own to take the knight back, loses 480 -- a queen for a pawn
-// and a knight --, not 800.
+//     min(T0, max(T1, min(T2, max(T3, ...))))
+//
+// -- after our captures the opponent picks the lower of stopping and going
+// on, after theirs we pick the higher -- down to the last capture that can
+// be made. Comparing that with the threshold needs no value: min(a, b) >= t
+// is "a >= t and b >= t", max(a, b) >= t is "a >= t or b >= t". So the
+// answer is settled on the way:
+//   - after one of our captures, a balance below the threshold answers no:
+//     the opponent stops there;
+//   - after one of theirs, a balance at or above it answers yes: we stop
+//     there;
+//   - when the side to recapture has nothing left, the answer is whether we
+//     made the last capture -- we got there only with a balance at or above
+//     the threshold, they only with one below it.
+// The answer is exactly the one the whole exchange, followed to its end and
+// propagated back, would give; only the captures after the deciding one are
+// never looked at.
+//
+// The sequence: the moving piece leaves its square, which may uncover a
+// slider behind it; then the side to recapture takes with its cheapest
+// attacker, that piece leaves its square in turn, and the attackers of the
+// target are recomputed from the occupancy, so sliders lined up behind come
+// into play (x-rays). A king takes only when the other side has no attacker
+// left there (see the guard below).
 //
 // Used by the pickers to tell good captures from bad ones (see
 // holds_material() below): MovePicker defers a losing capture until after
 // the quiet moves, CapturePicker drops it -- quiescence search and ProbCut
 // never search a capture that loses material.
 
-int see(const Board& board, Move m) {
-    Square from = from_sq(m);
-    Square to   = to_sq(m);
+bool see_ge(const Board& board, Move m, int threshold) {
+    const Square from = from_sq(m);
+    const Square to   = to_sq(m);
 
-    // Determine the initial capture value and attacker piece type
-    int gain[64];
-    int d = 0;
-
-    PieceType attacker_type = type_of(board.piece_at(from));
-
+    // T0, and the piece left standing on the target square: the one the
+    // first recapture would take.
+    PieceType on_target = type_of(board.piece_at(from));
+    int balance;
     if (move_type(m) == EN_PASSANT) {
-        gain[d] = PIECE_VALUE[PAWN];
+        balance = PIECE_VALUE[PAWN];
     } else if (move_type(m) == PROMOTION) {
-        Piece victim = board.piece_at(to);
-        gain[d] = (victim != NO_PIECE ? PIECE_VALUE[type_of(victim)] : 0)
+        const Piece victim = board.piece_at(to);
+        balance = (victim != NO_PIECE ? PIECE_VALUE[type_of(victim)] : 0)
                 + PIECE_VALUE[promotion_type(m)] - PIECE_VALUE[PAWN];
-        attacker_type = promotion_type(m);
+        on_target = promotion_type(m);
     } else {
-        Piece victim = board.piece_at(to);
-        if (victim == NO_PIECE) return 0;
-        gain[d] = PIECE_VALUE[type_of(victim)];
+        const Piece victim = board.piece_at(to);
+        if (victim == NO_PIECE) return 0 >= threshold;  // nothing to exchange
+        balance = PIECE_VALUE[type_of(victim)];
     }
 
-    // Build occupancy with the moving piece removed from its origin
-    Bitboard occ = board.occupancy();
-    occ ^= (1ULL << from);
+    // From here on the balance is counted from the threshold, so the two
+    // questions above become "is it negative?" and "is it not?". Below the
+    // threshold already: no, whether anyone recaptures or not.
+    balance -= threshold;
+    if (balance < 0) return false;
 
-    // For en passant, also remove the captured pawn from occupancy
+    // The occupancy without the moving piece -- and, en passant, without
+    // the pawn it takes, which is not on the target square -- and every
+    // piece of either side attacking the target through it.
+    Bitboard occ = board.occupancy() ^ (1ULL << from);
     if (move_type(m) == EN_PASSANT) {
-        Square ep_captured = (board.side_to_move == WHITE)
-                           ? Square(to - 8) : Square(to + 8);
+        const Square ep_captured = (board.side_to_move == WHITE)
+                                 ? Square(to - 8) : Square(to + 8);
         occ ^= (1ULL << ep_captured);
     }
-
-    // Get all attackers to the target square with updated occupancy
     Bitboard attackers = board.all_attackers_to(to, occ) & occ;
 
-    // The opponent recaptures first
-    Color side = ~board.side_to_move;
+    Color side      = ~board.side_to_move;  // the opponent recaptures first
+    bool  ours_last = true;                 // we made the latest capture
 
     while (true) {
-        d++;
-
-        // Find attackers belonging to the current side
-        Bitboard side_attackers = attackers & board.by_color[side];
+        const Bitboard side_attackers = attackers & board.by_color[side];
         if (!side_attackers) break;
 
-        // Find the cheapest attacker (PAWN < KNIGHT < BISHOP < ROOK < QUEEN < KING).
-        // The cheapest-first order is what makes the exchange optimal: a side
-        // always recaptures with its least valuable piece to minimize what it
-        // risks losing on the next recapture.
+        // The cheapest attacker (PAWN < KNIGHT < BISHOP < ROOK < QUEEN <
+        // KING). The cheapest-first order is what makes the exchange optimal:
+        // a side always recaptures with its least valuable piece, to risk as
+        // little as it can on the next recapture.
         PieceType pt;
         for (pt = PAWN; pt <= KING; pt = PieceType(pt + 1)) {
             if (side_attackers & board.pieces[pt]) break;
         }
 
-        // King-capture legality guard.
-        // A king may capture on the target square ONLY if the opposing side has
-        // no remaining attacker there: capturing into a defended square would
-        // move the king into check, which is illegal. The cheapest-attacker
-        // loop above selects the king only when it is this side's sole
-        // remaining attacker (every cheaper piece type was already exhausted),
-        // so reaching this point with pt == KING means the king is the only
-        // piece that could perform this recapture. If the opponent still
-        // attacks the square, that recapture cannot happen and the exchange
-        // ends here -- with no king capture counted.
+        // King-capture legality guard. A king may capture on the target
+        // square ONLY if the opposing side has no remaining attacker there:
+        // capturing into a defended square would move the king into check,
+        // which is illegal. The loop above selects the king only when it is
+        // this side's sole remaining attacker (every cheaper piece type was
+        // already exhausted), so if the opponent still attacks the square,
+        // no recapture can happen and the exchange ends here, with no king
+        // capture counted.
         //
-        // Without this guard the swap-off wrongly lets the king recapture into
-        // a defended square. Because PIECE_VALUE[KING] is 0, the phantom king
-        // capture then produces a spuriously negative SEE for the original
-        // move. Concrete example: White Re2 (with Re1 behind it as an x-ray
-        // defender) takes a black pawn on e5 defended only by the black king on
-        // e6. The real value is +100 (White wins the pawn cleanly, since Kxe5
-        // is illegal -- e5 stays covered by Re1). Without the guard SEE assumes
-        // Kxe5, then Rxe5, and reports -400 (as if White loses the rook). That
-        // wrong negative would order the capture as a losing capture and, worse,
-        // prune it in quiescence -- making the engine blind to a sound tactic.
-        // The guard yields the correct +100.
+        // Without this guard the exchange wrongly lets the king recapture
+        // into a defended square, and since PIECE_VALUE[KING] is 0 the
+        // phantom capture makes the original move look like a loss.
+        // Concrete example: White Re2 (with Re1 behind it as an x-ray
+        // defender) takes a black pawn on e5 defended only by the black king
+        // on e6. White wins the pawn cleanly, +100, since Kxe5 is illegal --
+        // e5 stays covered by Re1. Without the guard the exchange would go
+        // on Kxe5, Rxe5 and come out at -400, as if White lost the rook:
+        // the capture would be ordered as a losing one and, worse, pruned in
+        // quiescence, leaving the engine blind to a sound tactic.
         //
-        // Break safety: d was incremented at the top of this iteration but
-        // gain[d] has NOT been written yet. The backward-propagation loop below
-        // starts with `--d`, so it reads gain[d-1] downward and never touches
-        // the unwritten gain[d]. Breaking here is therefore safe and leaves
-        // gain[] consistent.
-        //
-        // Like all simple SEE, this still ignores pins (a pinned defender is
-        // treated as a real defender even when it cannot legally recapture).
-        // Pin-awareness is a separate, larger approximation not addressed here.
+        // Like all simple exchange evaluation, this still ignores pins (a
+        // pinned defender is treated as a real defender even when it cannot
+        // legally recapture).
         if (pt == KING && (attackers & board.by_color[~side]))
             break;
 
-        // Negamax gain: the value of the piece we just captured minus what the
-        // previous side stood to gain. Subtracting the previous gain expresses
-        // the alternating nature of the exchange (each capture is a response to
-        // the last), so a positive gain[d] means this recapture is favorable
-        // for the side to move at this step.
-        gain[d] = PIECE_VALUE[attacker_type] - gain[d - 1];
+        // The capture: the piece on the target is lost to the side that
+        // stood there -- ours when we made the latest capture, theirs
+        // otherwise.
+        balance = ours_last ? balance - PIECE_VALUE[on_target]
+                            : balance + PIECE_VALUE[on_target];
+        ours_last = !ours_last;
 
-        // No early stop once a side is sure to come out ahead: that would
-        // keep the sign but leave this capture out of the backward pass
-        // below, and with it the exact amount (see the comment above).
+        // The two settled cases (see above): after our capture the opponent
+        // can stop us short of the threshold; after theirs we can stop at
+        // or above it.
+        if (ours_last) {
+            if (balance < 0) return false;
+        } else {
+            if (balance >= 0) return true;
+        }
 
-        attacker_type = pt;
+        on_target = pt;
 
-        // Remove the cheapest attacker from occupancy (x-ray discovery)
+        // The capturing piece leaves its square (x-ray discovery), and the
+        // attackers are recomputed with the new occupancy.
         occ ^= (1ULL << lsb(side_attackers & board.pieces[pt]));
-
-        // Recompute attackers with the new occupancy
         attackers = board.all_attackers_to(to, occ) & occ;
 
         side = ~side;
     }
 
-    // Propagate backwards: at each ply, the capturing side chooses the best
-    // option between capturing (gain[d]) and not capturing (-gain[d-1]).
-    while (--d) {
-        gain[d - 1] = -std::max(-gain[d - 1], gain[d]);
-    }
-
-    return gain[0];
+    // The side to recapture has no (legal) capture left, so the exchange
+    // ends with the latest capture. The loop has already answered for every
+    // capture of ours that left the balance below the threshold and every
+    // one of theirs that left it at or above, so the latest left it at or
+    // above when it was ours (yes) and below when it was theirs (no).
+    return ours_last;
 }
 
 // =============================================================================
@@ -231,13 +251,14 @@ static int capture_score(const Board& board, Move m) {
 // the attacker is recaptured, the trade is even or better -- so it is good
 // without computing SEE; so are en passant (pawn for pawn), capturing
 // promotions (the attacker is a pawn) and quiet queen promotions. Otherwise
-// SEE decides: good when the exchange comes out level or better.
+// SEE decides: good when the exchange comes out level or better, a
+// threshold of 0.
 static bool holds_material(const Board& board, Move m) {
     Piece victim = board.piece_at(to_sq(m));
     if (victim == NO_PIECE) return true;  // en passant or a quiet queen promotion
     PieceType att = type_of(board.piece_at(from_sq(m)));
     if (PIECE_VALUE[att] <= PIECE_VALUE[type_of(victim)]) return true;
-    return see(board, m) >= 0;
+    return see_ge(board, m, 0);
 }
 
 // =============================================================================
@@ -318,8 +339,12 @@ bool MovePicker::usable_quiet(Move m) const {
     // The cheap tests first, so that is_pseudo_legal() runs only for a move
     // that can still be a quiet move here.
     if (m == MOVE_NONE || m == tt_move_) return false;
+    // Castling goes straight to the full test, which covers all its rules
+    // (in check, none). The test below would not do for it: in Chess960
+    // the square the king lands on may hold its castling rook.
+    if (move_type(m) == CASTLING) return is_pseudo_legal(board_, m);
     if (board_.piece_at(to_sq(m)) != NO_PIECE) return false;
-    if (move_type(m) != NORMAL && move_type(m) != CASTLING) return false;
+    if (move_type(m) != NORMAL) return false;
     // In check, an evasion: a move from the king's square, or one that
     // lands on the mask. Out of check the mask holds every square.
     if (   !(square_bb(to_sq(m)) & evasion_mask_)

@@ -1,9 +1,15 @@
 // =============================================================================
-// Last modified: 2026-10-28 17:15
+// Last modified: 2026-12-08 12:36
 // search.h -- Search engine declarations
 //
 // Implements iterative deepening with negamax alpha-beta search and
 // quiescence search. Uses the transposition table and time manager.
+//
+// Facon 1.0 -- Oxido
+//   - Initial implementation: SearchResult, SearchStats (nodes, TT hits and
+//     quiescence nodes) and the Search class -- go(), the iterative
+//     deepening; negamax(); quiescence(); and the move-ordering helpers
+//     move_score() and sort_moves() --, with its global instance, Searcher.
 //
 // Facon 1.1 -- Herrumbre
 //   - Killer move heuristic, seldepth tracking, abort flag, root_best_move_,
@@ -317,6 +323,68 @@
 //     tb_in_use(), for "tbhits", and tb_root_score(), the tables' verdict;
 //     and the worker's shown_score() and table_shown(), for the scores the
 //     output shows.
+//
+// Facon 1.9 -- Vaina
+//   - A static_assert keeps SE_MIN_DEPTH high enough for the singular
+//     verification to keep a ply of search: at depth 0 it would run in
+//     quiescence, which does not know the excluded move.
+//   - Removed, never read: SearchStats::tt_hits (the search profile has its
+//     own count) and last_output_ms_.
+//   - Comment corrections: help() also shares the correction history's
+//     position tables; the aspiration window is left out after any decisive
+//     score, a tablebase result included; current_depth_ is set by
+//     begin_iteration() and read by more than the heartbeat; and
+//     root_move_count_ serves the "new best" line, not currmove. The
+//     comments on the search's constants describe them as they are.
+//   - Header: the 1.0 section, which this file lacked, added.
+//   - SearchStats: a node is in one of its two node counters, not in both.
+//     A node that negamax() receives at depth 0 and passes to quiescence()
+//     was counted by each of them; negamax() now takes it out of its own
+//     count (search.cpp). The comments of nodes and qnodes, and of the
+//     search profile's NODES, say what each one counts.
+//   - The search profile's NMP_CUTS: a null-move search that fails high with
+//     a mate or a tablebase score no longer cuts (search.cpp), and the
+//     comment says which ones the counter counts.
+//   - Comment of root_first_ and root_raised_: after a fail-high of the
+//     aspiration window root_raised_ carries over until the next search
+//     finds that move below alpha; negamax() then clears it (search.cpp).
+//   - negamax() and quiescence() take in_check, whether the side to move is
+//     in check, from their caller (search.cpp).
+//   - LMR_table is declared int8_t: its values fit in a byte.
+//   - Comments of IIR: it reduces a node that has no TT move, with or
+//     without a TT entry (search.cpp).
+//   - Comment of eval_ctx_: the evaluation context holds a second cache, of
+//     the kings' pawn terms (eval.h).
+//   - The search's parameters are declared FACON_TUNABLE (tune.h), which a
+//     normal build reads as constexpr: there they are the same constants.
+//     In the tune build they are variables, each one set by a UCI option;
+//     there the static_asserts on SE_MIN_DEPTH and on ProbCut's depths are
+//     left out, as the options' ranges and tune_apply() keep what they
+//     check. tune_params() and tune_apply(), tune build only.
+//   - The search's parameters take the values of an SPSA tune of the fifty
+//     of them together (30,000 game pairs of self-play at 10+0.1), rounded.
+//     PC_MIN_DEPTH is 6, not the tune's 5: it must stay above PC_REDUCTION,
+//     now 5, and the tune build raised it to 6 whenever the two met. The
+//     comments that stated the old values state the new ones; a note says
+//     where the values come from.
+//   - MultiPV: MULTIPV_DEFAULT and MULTIPV_MAX, the option's default and
+//     largest value; start() takes the number of lines, which the pool
+//     keeps in multipv_ (search() always one). The main thread's worker
+//     searches them one after another in each iteration (go(),
+//     search.cpp): RootLine, lines_ and prev_lines_ hold them,
+//     multipv_line_ says which one is being searched, root_hint_ is the
+//     root move tried first for it, and root_line_taken() the root moves
+//     its search leaves out.
+//   - Ponder: SearchResult::ponder, the move bestmove names for the GUI to
+//     ponder on; start() takes the "Ponder" option, which the pool keeps
+//     in report_ponder_ (search() never names one); ponderhit(), for the
+//     "ponderhit" command, under the stop mutex, which guards TM.pondering
+//     too. Comments of go(), start() and stop(): bestmove waits for
+//     "ponderhit" or "stop" while the search ponders.
+//   - searchmoves: start() takes the root moves the search may play, which
+//     the pool keeps in search_moves_ (search() none, for every move);
+//     root_move_allowed() keeps the root to them. A mate search ("go
+//     mate") probes no tables: tb_cardinality_ is 0 for it.
 // =============================================================================
 
 #pragma once
@@ -328,6 +396,7 @@
 #include "movegen.h"
 #include "eval.h"
 #include "syzygy.h"           // Syzygy::RootRanking -- the root the tablebases rank
+#include "tune.h"             // FACON_TUNABLE, TuneParam -- the tune build
 #include <atomic>             // std::atomic -- the helpers' stop flag, the published node counts
 #include <condition_variable> // std::condition_variable -- the pool threads' waits
 #include <memory>             // std::unique_ptr -- each pool thread owns its worker
@@ -343,22 +412,39 @@
 // SEARCH RESULT
 // =============================================================================
 // Returned by the top-level search function with the best move and score.
+// 'ponder' is the move "bestmove X ponder Y" names for the GUI to ponder on
+// (Y), legal in the position after best_move: found only when the "Ponder"
+// option is on (Search::start()), and MOVE_NONE otherwise or when there is
+// none (go(), search.cpp).
 
 struct SearchResult {
     Move  best_move = MOVE_NONE;
     Score score     = 0;
     int   depth     = 0;  // Depth of the last completed iteration
+    Move  ponder    = MOVE_NONE;
 };
 
 // =============================================================================
 // SEARCH STATS
 // =============================================================================
 // Counters updated during search, used for UCI info output.
+//
+// The node count the engine reports is nodes + qnodes, and a node is counted
+// by the function that searches it. negamax() counts every node it is called
+// on; one that arrives at depth 0 it passes to quiescence(), which searches
+// it and counts it, and negamax() takes it out of its own count at the
+// hand-over. Both functions were called on that node, and it is counted
+// once, as a quiescence node.
+//
+// A node searched more than once is counted each time: by a re-search, by
+// the singular verification, and by razoring, whose verification is a
+// quiescence search of the node negamax() is at.
 
 struct SearchStats {
-    uint64_t nodes    = 0;  // Nodes visited in negamax() only (not quiescence)
-    uint64_t tt_hits  = 0;  // Transposition table hits
-    uint64_t qnodes   = 0;  // Nodes visited in quiescence()
+    uint64_t nodes    = 0;  // negamax()'s nodes, less those it passed to
+                            // quiescence() at depth 0
+    uint64_t qnodes   = 0;  // quiescence()'s nodes, those negamax() passed
+                            // to it included
     uint64_t tbhits   = 0;  // Positions the tablebases answered (negamax())
     int      seldepth = 0;  // Maximum depth reached including quiescence
     // Note: use (nodes + qnodes) for total node count and NPS reporting.
@@ -396,7 +482,8 @@ struct SearchProfile {
     // aborted on the way.
     enum Counter {
         // Nodes
-        NODES,               // main-search nodes, as SearchStats::nodes counts them
+        NODES,               // main-search nodes, counted on entry:
+                             // SearchStats::nodes plus TO_QUIESCENCE
         QNODES,              // quiescence nodes, as SearchStats::qnodes counts them
         IN_CHECK,            // main-search nodes in check, extended one ply
         DRAWS,               // main-search draws: repetition, the 50-move rule
@@ -414,7 +501,7 @@ struct SearchProfile {
         PV_NODES,            // expanded nodes with an open window (beta - alpha > 1)
         NONPV_NODES,         // expanded nodes with a null window
         IIR,                 // PV and expected cut nodes reduced one ply for
-                             // lack of a TT entry
+                             // lack of a TT move
 
         // Pruning of whole nodes
         RFP_CUTS,            // nodes reverse futility pruning returned from
@@ -422,7 +509,8 @@ struct SearchProfile {
         RAZOR_CUTS,          // ... after which the node returned
         NMP_TRIES,           // null-move searches
         NMP_PLIES,           // the plies their reductions took off, summed
-        NMP_CUTS,            // null-move searches that failed high: the node returned
+        NMP_CUTS,            // null-move searches that failed high without a
+                             // decisive score: the node returned
         PROBCUT_TRIES,       // nodes that passed ProbCut's gate and TT veto
         PROBCUT_CUTS,        // ... and returned on one of its captures
 
@@ -667,18 +755,21 @@ public:
     // The main thread's search: a full iterative deepening search on the
     // given board. Reads its limits from TM (TimeManager): the clock or
     // movetime, the depth limit, the node limit, and whether this is
-    // "go infinite". Starts the helpers once it knows there is something to
-    // search, and stops them before it returns. Prints UCI info lines to
-    // stdout and returns the best move found. Does not print bestmove: the
-    // pool does (Search, in search.cpp), after waiting for "stop" under
-    // "go infinite".
+    // "go infinite" or "go ponder". Starts the helpers once it knows there
+    // is something to search, and stops them before it returns. Prints UCI
+    // info lines to stdout and returns the best move found, with the move
+    // to ponder on when the "Ponder" option asks for it. Does not print
+    // bestmove: the pool does (Search, in search.cpp), after waiting for
+    // "stop" under "go infinite", or for "ponderhit" or "stop" while the
+    // search ponders.
     SearchResult go(Board& board);
 
     // A helper's search: the same iterative deepening as go(), from depth
     // 1, on its own copy of the root position, with its own aspiration
-    // windows and tables, sharing only the transposition table. It prints
-    // nothing, never reads the time manager, and has no limit of its own:
-    // it searches until the main thread stops it (Search::stop_helpers()).
+    // windows and tables, sharing only the transposition table and the
+    // correction history's position tables. It prints nothing, never reads
+    // the time manager, and has no limit of its own: it searches until the
+    // main thread stops it (Search::stop_helpers()).
     void help(Board& board);
 
     // Returns total nodes searched in this worker's last search (negamax +
@@ -724,6 +815,11 @@ public:
     // -------------------------------------------------------------------------
     // Constants used by structures defined outside the class (e.g. LMP_TABLE
     // in search.cpp) must be public to be accessible from the global scope.
+    //
+    // The search's parameters, here and in the private section below, are
+    // declared FACON_TUNABLE (tune.h). Their values are those of an SPSA
+    // tune of the fifty of them together, rounded: 30,000 game pairs of
+    // self-play at 10+0.1 (1.9).
 
     // Maximum depth where LMP applies. Beyond this, threshold is too large
     // to provide meaningful savings vs the risk of pruning a critical move.
@@ -733,11 +829,26 @@ public:
 
     // The base of late move reductions: the entry of LMR_table for depth d
     // and the m-th legal move is int(LMR_BASE + ln(d) * ln(m) / LMR_DIVISOR).
-    // The offset rounds to the nearest ply; a larger divisor reduces less.
-    // Read by init_lmr_table() (search.cpp), which is not a member. Seeds
-    // for SPSA, like the adjustments below.
-    static constexpr double LMR_BASE    = 0.5;
-    static constexpr double LMR_DIVISOR = 2.25;
+    // The offset, just under a half, all but rounds to the nearest ply; a
+    // larger divisor reduces less.
+    // Read by init_lmr_table() (search.cpp), which is not a member.
+    static FACON_TUNABLE double LMR_BASE    = 0.49;
+    static FACON_TUNABLE double LMR_DIVISOR = 2.17;
+
+#ifdef FACON_TUNE
+    // The tune build's parameters (tune.h): the search's constants declared
+    // FACON_TUNABLE, LMP_TABLE's entries and the two above, each with the
+    // range and the SPSA step of its option. count receives how many there
+    // are. The UCI handler lists them, sets them and prints them for a
+    // tuner (uci.cpp).
+    static TuneParam* tune_params(int& count);
+
+    // Puts the options' values in place: every parameter gets its option's
+    // value -- LMR_BASE and LMR_DIVISOR a hundredth of it --, PC_MIN_DEPTH
+    // is raised above PC_REDUCTION when it is not, and LMR_table is worked
+    // out again. With no search running: the search threads read them.
+    static void tune_apply();
+#endif
 
 private:
     SearchStats stats_;
@@ -816,13 +927,14 @@ private:
     // the same moments, for the "tbhits" the main thread prints.
     std::atomic<uint64_t> tbhits_published_{0};
 
-    // This search's evaluation context: the pawn-structure cache that every
-    // evaluate() call reads and fills (see EvalContext in eval.h). Used only
-    // by the thread that runs the search; the UCI thread's debug commands
-    // evaluate with a context of their own (uci.h), so the cache is never
-    // shared between threads. Never cleared, not even by "ucinewgame": an
-    // entry is used only when its full key matches, and what a pawn
-    // structure evaluates to never changes while the engine runs.
+    // This search's evaluation context: the caches, of pawn structures and of
+    // the kings' pawn terms, that every evaluate() call reads and fills (see
+    // EvalContext in eval.h). Used only by the thread that runs the search;
+    // the UCI thread's debug commands evaluate with a context of their own
+    // (uci.h), so the caches are never shared between threads. Never cleared,
+    // not even by "ucinewgame": an entry is used only when its full key
+    // matches, and what the terms under a key add up to never changes while
+    // the engine runs.
     EvalContext eval_ctx_;
 
     // Best move at the root (ply 0), updated directly inside negamax() whenever
@@ -843,7 +955,9 @@ private:
     // again may then start from another move, and one that beats its lowered
     // alpha is not shown better than the previous best, which failed below
     // the old one. After a fail-high they carry over: alpha stays where it
-    // was, so what beat it still did.
+    // was, so what beat it still did -- until the search that follows finds
+    // root_raised_ itself below alpha, as an unstable search can: negamax()
+    // then clears it, since that search no longer shows it better.
     Move root_first_  = MOVE_NONE;
     Move root_raised_ = MOVE_NONE;
 
@@ -908,11 +1022,11 @@ private:
     // history: HISTORY_BONUS_SCALE times depth^2, up to HISTORY_BONUS_MAX.
     // A step of depth^2 alone (16 at depth 4, against a bound of 50,000)
     // left the entries too small for what reads them as amounts: late move
-    // reductions adjust by one ply per LMR_HISTORY_DIVISOR (1,000) of
-    // history. The cap, a quarter of the bound, is reached at depth 28.
-    // Seeds for SPSA, the values the self-play measurements were taken with.
-    static constexpr int HISTORY_BONUS_SCALE = 16;
-    static constexpr int HISTORY_BONUS_MAX   = HISTORY_MAX / 4;
+    // reductions adjust by one ply per LMR_HISTORY_DIVISOR (1,063) of
+    // history. The cap, a little under a quarter of the bound, is reached
+    // at depth 26.
+    static FACON_TUNABLE int HISTORY_BONUS_SCALE = 18;
+    static FACON_TUNABLE int HISTORY_BONUS_MAX   = 11885;
 
     // Countermove table: for each (piece, to_square) of the previous move
     // played, remembers the quiet move that refuted it (caused a beta cutoff)
@@ -985,27 +1099,26 @@ private:
     // The two move tables, about 4 KB, stay each worker's: they follow the
     // line a thread is searching. new_game() clears them.
     //
-    // The values below are seeds for SPSA (1.9), the ones the prototype was
-    // measured with.
+    // The values below are the ones the prototype was measured with.
     //
     // A position table holds 16,384 entries per side to move (32 KB),
     // indexed by a key's top 14 bits.
     static constexpr int CORRECTION_INDEX_BITS = 14;
     static constexpr int CORRECTION_SIZE       = 1 << CORRECTION_INDEX_BITS;
     // An entry stays within +/-1024 (the gravity update's bound): over
-    // CORRECTION_SCALE, at most 64 centipawns from one table.
+    // CORRECTION_SCALE, at most 78 centipawns from one table.
     static constexpr int CORRECTION_LIMIT      = 1024;
     // The entries' sum divided by this is the correction in centipawns.
-    static constexpr int CORRECTION_SCALE      = 16;
-    // Training: a node's miss counts up to 256 centipawns, about two and a
+    static FACON_TUNABLE int CORRECTION_SCALE      = 13;
+    // Training: a node's miss counts up to 241 centipawns, nearly two and a
     // half pawns -- beyond that it is more likely tactics than a misjudged
-    // arrangement. The step, in entry units, is the miss times depth / 8 --
+    // arrangement. The step, in entry units, is the miss times depth / 6 --
     // it grows with the depth, since a deeper result says more -- and at
-    // most a quarter of an entry's range, so that no single result swings
-    // a table.
-    static constexpr int CORRECTION_RESIDUAL_MAX  = 256;
-    static constexpr int CORRECTION_DEPTH_DIVISOR = 8;
-    static constexpr int CORRECTION_STEP_MAX      = CORRECTION_LIMIT / 4;
+    // most about a quarter of an entry's range, so that no single result
+    // swings a table.
+    static FACON_TUNABLE int CORRECTION_RESIDUAL_MAX  = 241;
+    static FACON_TUNABLE int CORRECTION_DEPTH_DIVISOR = 6;
+    static FACON_TUNABLE int CORRECTION_STEP_MAX      = 264;
 
     // The five position tables, shared by the pool's threads.
     struct CorrectionTables {
@@ -1065,7 +1178,7 @@ private:
     // -------------------------------------------------------------------------
 
     // Minimum remaining depth to attempt a null move.
-    static constexpr int NMP_MIN_DEPTH = 3;
+    static FACON_TUNABLE int NMP_MIN_DEPTH = 2;
 
     // The null move's reduction R, in plies beyond the move itself: the null
     // search runs at std::max(0, depth - 1 - R), with
@@ -1078,14 +1191,13 @@ private:
     // NMP_EVAL_REDUCTION_MAX: the further the evaluation stands above beta,
     // the less a shallower search risks. The null move runs only with the
     // static evaluation at or above beta, so that term is never negative.
-    // The four values are seeds for SPSA.
     // The std::max(0, ...) floor is required: without it a node at shallow
     // depth would pass a negative depth, causing infinite recursion since a
     // negative depth does not enter quiescence (only exactly 0 does).
-    static constexpr int NMP_REDUCTION          = 3;
-    static constexpr int NMP_DEPTH_DIVISOR      = 4;
-    static constexpr int NMP_EVAL_DIVISOR       = 200;
-    static constexpr int NMP_EVAL_REDUCTION_MAX = 3;
+    static FACON_TUNABLE int NMP_REDUCTION          = 3;
+    static FACON_TUNABLE int NMP_DEPTH_DIVISOR      = 4;
+    static FACON_TUNABLE int NMP_EVAL_DIVISOR       = 205;
+    static FACON_TUNABLE int NMP_EVAL_REDUCTION_MAX = 3;
 
     // Depth at which TM extensions apply their full factor.
     // The quadratic scaling in go() gives near-zero effect at low depths
@@ -1120,26 +1232,30 @@ private:
     //     and 3.9% above +1000. With history steps of depth squared (before
     //     HISTORY_BONUS_SCALE) nine in ten stayed within +/-1000, and the
     //     adjustment hardly acted.
-    // A move whose reduction comes to 0 or less is not reduced. The values
-    // are seeds for SPSA.
+    // A move whose reduction comes to 0 or less is not reduced.
 
-    // Minimum remaining depth to attempt LMR. At shallow depths the overhead
-    // of a re-search on fail-high outweighs the pruning benefit.
-    static constexpr int LMR_MIN_DEPTH = 3;
+    // Minimum remaining depth to attempt LMR. At depth 2 the reduced search
+    // cannot go below one ply (search.cpp), the full depth there: what LMR
+    // changes at that depth is the child's node type -- a cut node, as for
+    // any reduced search -- and the search again one ply deeper of a move
+    // that beat the best score by far (below).
+    static FACON_TUNABLE int LMR_MIN_DEPTH = 2;
 
     // Legal moves searched before LMR applies, never reduced: the first one
     // at a non-PV node, the first two at a PV node.
-    static constexpr int LMR_MIN_MOVES    = 1;
-    static constexpr int LMR_MIN_MOVES_PV = 2;
+    static FACON_TUNABLE int LMR_MIN_MOVES    = 1;
+    static FACON_TUNABLE int LMR_MIN_MOVES_PV = 2;
 
-    // The adjustments (see above).
-    static constexpr int LMR_PV_ADJ            = 1;
-    static constexpr int LMR_CUT_NODE_ADJ      = 1;
-    static constexpr int LMR_NOT_IMPROVING_ADJ = 1;
-    static constexpr int LMR_KILLER_ADJ        = 1;
-    static constexpr int LMR_CHECK_ADJ         = 1;
-    static constexpr int LMR_HISTORY_DIVISOR   = 1000;
-    static constexpr int LMR_HISTORY_MAX_ADJ   = 2;
+    // The adjustments (see above). LMR_CHECK_ADJ is 0: the SPSA tune took
+    // it to the bottom of its range, and a quiet move that gives check is
+    // reduced like any other.
+    static FACON_TUNABLE int LMR_PV_ADJ            = 1;
+    static FACON_TUNABLE int LMR_CUT_NODE_ADJ      = 2;
+    static FACON_TUNABLE int LMR_NOT_IMPROVING_ADJ = 1;
+    static FACON_TUNABLE int LMR_KILLER_ADJ        = 1;
+    static FACON_TUNABLE int LMR_CHECK_ADJ         = 0;
+    static FACON_TUNABLE int LMR_HISTORY_DIVISOR   = 1063;
+    static FACON_TUNABLE int LMR_HISTORY_MAX_ADJ   = 1;
 
     // The search again of a reduced move that beat alpha: normally at full
     // depth; one ply deeper when its reduced score beat the best score so
@@ -1149,9 +1265,9 @@ private:
     // LMR_SHALLOWER_MARGIN_PER_PLY per ply (a move barely better is
     // unlikely to need all of it). When one ply shallower is no deeper than
     // the reduced search, the reduced score stands.
-    static constexpr int LMR_DEEPER_MARGIN            = 40;
-    static constexpr int LMR_DEEPER_MARGIN_PER_PLY    = 2;
-    static constexpr int LMR_SHALLOWER_MARGIN_PER_PLY = 1;
+    static FACON_TUNABLE int LMR_DEEPER_MARGIN            = 28;
+    static FACON_TUNABLE int LMR_DEEPER_MARGIN_PER_PLY    = 2;
+    static FACON_TUNABLE int LMR_SHALLOWER_MARGIN_PER_PLY = 1;
 
     // Easy move reduction factor per iteration. When a position qualifies as
     // easy (PV and score stable for >= 5 iterations at depth >= 10), each
@@ -1168,60 +1284,78 @@ private:
     // Reverse futility pruning (RFP): at the node level, if static_eval minus
     // a margin already exceeds beta, skip the entire node -- never a PV node.
     // Maximum depth for RFP.
-    static constexpr int RFP_MAX_DEPTH = 3;
+    static FACON_TUNABLE int RFP_MAX_DEPTH = 4;
 
     // Margin per depth level for reverse futility pruning (centipawns).
     // At depth d, prune if eval - RFP_MARGIN * d >= beta.
-    static constexpr int RFP_MARGIN = 100;
+    static FACON_TUNABLE int RFP_MARGIN = 83;
 
     // Move-level futility pruning: skip quiet moves when static_eval plus a
     // margin is still at or below alpha -- never a move that gives check.
     // Maximum depth for move-level futility.
-    static constexpr int FUTILITY_MAX_DEPTH = 10;
+    static FACON_TUNABLE int FUTILITY_MAX_DEPTH = 10;
 
     // The margin of move-level futility pruning (centipawns): a base plus
     // FUTILITY_MARGIN per ply. At depth d, skip quiet moves if
     // eval + FUTILITY_MARGIN_BASE + FUTILITY_MARGIN * d <= alpha (the
     // margin grows by FUT_IMPROVING_BONUS when improving, below).
-    static constexpr int FUTILITY_MARGIN_BASE = 50;
-    static constexpr int FUTILITY_MARGIN      = 60;
+    static FACON_TUNABLE int FUTILITY_MARGIN_BASE = 47;
+    static FACON_TUNABLE int FUTILITY_MARGIN      = 52;
 
-    // Improving modulation (seeds; see the eval pipeline in search.cpp).
+    // Improving modulation (see the eval pipeline in search.cpp).
     // RFP prunes MORE when improving -- above beta and rising, trust the
     // fail-high: its margin shrinks by RFP_IMPROVING_BONUS. Move-level
     // futility prunes LESS when improving -- below alpha but rising, quiet
     // moves may keep recovering: its margin grows by FUT_IMPROVING_BONUS.
-    static constexpr int RFP_IMPROVING_BONUS = 60;
-    static constexpr int FUT_IMPROVING_BONUS = 60;
+    static FACON_TUNABLE int RFP_IMPROVING_BONUS = 64;
+    static FACON_TUNABLE int FUT_IMPROVING_BONUS = 63;
 
     // Singular extensions: the verification fires only at
     // depth >= SE_MIN_DEPTH, with a TT entry searched to at least
     // depth - 3 and a non-UPPER bound. The verification window sits
     // SE_MARGIN * depth below the TT score.
-    static constexpr int SE_MIN_DEPTH = 8;
-    static constexpr int SE_MARGIN    = 3;
+    static FACON_TUNABLE int SE_MIN_DEPTH = 8;
+    static FACON_TUNABLE int SE_MARGIN    = 3;
+
+    // The verification is searched at (depth - 1) / 2 (search.cpp), which
+    // must leave it at least one ply. At depth 0 negamax() hands the node to
+    // quiescence, which knows nothing of the excluded move: the node would
+    // be "verified" with the very move in question among those it tries.
+    // The shallowest verification is that of a node at SE_MIN_DEPTH. In
+    // the tune build, where it is not a constant, its option's range keeps
+    // it there (tune_params(), search.cpp).
+#ifndef FACON_TUNE
+    static_assert((SE_MIN_DEPTH - 1) / 2 >= 1,
+                  "the singular verification must keep at least one ply of"
+                  " search: quiescence ignores the excluded move");
+#endif
 
     // ProbCut: at non-PV nodes of depth >= PC_MIN_DEPTH, a SEE-safe capture
     // whose (depth - PC_REDUCTION) search reaches beta + PC_MARGIN triggers
     // an immediate cutoff. The eval gate skips the attempt unless static_eval
     // is within PC_EVAL_GATE of beta or above.
-    static constexpr int PC_MIN_DEPTH = 5;
-    static constexpr int PC_REDUCTION = 4;
-    static constexpr int PC_MARGIN    = 180;
-    static constexpr int PC_EVAL_GATE = 100;
+    static FACON_TUNABLE int PC_MIN_DEPTH = 6;
+    static FACON_TUNABLE int PC_REDUCTION = 5;
+    static FACON_TUNABLE int PC_MARGIN    = 175;
+    static FACON_TUNABLE int PC_EVAL_GATE = 101;
     // The reduced search keeps at least one ply: negamax() takes no
     // negative depth (it enters quiescence only at exactly 0, and a
-    // negative depth would recurse without end).
+    // negative depth would recurse without end). In the tune build, where
+    // the two are not constants, tune_apply() keeps PC_MIN_DEPTH above
+    // PC_REDUCTION whatever their options say (search.cpp).
+#ifndef FACON_TUNE
     static_assert(PC_MIN_DEPTH > PC_REDUCTION,
                   "ProbCut's reduced search needs a depth of at least 1");
+#endif
 
     // -------------------------------------------------------------------------
     // INTERNAL ITERATIVE REDUCTIONS (IIR)
     // -------------------------------------------------------------------------
-    // When a node has no TT entry, move ordering at this node is less
-    // reliable. Rather than searching at full depth with a poor first move,
-    // reduce the depth by 1 and let a shallower search produce a better
-    // ordering signal that propagates back via the TT.
+    // When a node has no TT move -- no TT entry, or one without a move it
+    // can play -- move ordering at this node is less reliable. Rather than
+    // searching at full depth with a poor first move, reduce the depth by 1
+    // and let a shallower search produce a better ordering signal that
+    // propagates back via the TT.
     // Applied at PV nodes and at expected cut nodes (cut_node), where the
     // first move counts most -- a PV node gives it the open window, a cut
     // node expects it to fail high -- and not at expected all nodes, which
@@ -1229,7 +1363,7 @@ private:
 
     // Minimum depth for IIR. Below this, the savings from reducing are
     // negligible and the loss of accuracy is not worth it.
-    static constexpr int IIR_MIN_DEPTH = 4;
+    static FACON_TUNABLE int IIR_MIN_DEPTH = 3;
 
     // -------------------------------------------------------------------------
     // RAZORING
@@ -1241,13 +1375,13 @@ private:
     // below alpha. Applied only at non-PV nodes.
 
     // Maximum depth for razoring. Standard value used by HCE engines.
-    static constexpr int RAZOR_MAX_DEPTH = 2;
+    static FACON_TUNABLE int RAZOR_MAX_DEPTH = 2;
 
     // Margin per depth level for razoring (centipawns). At depth d, razor
     // is considered if static_eval + RAZOR_MARGIN * d < alpha. Then a
     // quiescence verification is run; if it confirms eval is well below
     // alpha, we return the qsearch score and skip the full search.
-    static constexpr int RAZOR_MARGIN = 250;
+    static FACON_TUNABLE int RAZOR_MARGIN = 241;
 
     // -------------------------------------------------------------------------
     // LATE MOVE PRUNING (LMP)
@@ -1273,16 +1407,17 @@ private:
     // in check, which is extended and searches every move, so sparing
     // checks costs nodes, the more the deeper the node; and most of the
     // mates that pruning checks hides are at depth 1.
-    static constexpr int LMP_SPARE_CHECKS_MAX_DEPTH = 1;
+    static FACON_TUNABLE int LMP_SPARE_CHECKS_MAX_DEPTH = 1;
 
     // -------------------------------------------------------------------------
     // ASPIRATION WINDOW PARAMETERS
     // -------------------------------------------------------------------------
 
     // Initial half-width of the aspiration window around the previous score.
-    // 50cp is a standard starting value: wide enough to rarely fail spuriously
-    // in stable positions, narrow enough to save meaningful nodes when it holds.
-    static constexpr int ASP_WINDOW = 50;  // centipawns
+    // 25 cp, half the common starting value the tune began from: a narrower
+    // window saves more nodes when it holds, at the cost of more searches
+    // again when it fails.
+    static FACON_TUNABLE int ASP_WINDOW = 25;  // centipawns
 
     // -------------------------------------------------------------------------
     // VERBOSITY / OBSERVABILITY
@@ -1296,11 +1431,6 @@ private:
     // long time controls (VVLTC) where a single iteration can run for many
     // minutes -- allows distinguishing a live deep search from a crash.
     static constexpr int64_t HEARTBEAT_INTERVAL_MS = 300000;  // 5 minutes
-
-    // Timestamp of the last output line of ANY kind. Updated after every
-    // stdout write including currmove and new-best. Not used by the heartbeat
-    // check (see last_heartbeat_ms_ below).
-    int64_t last_output_ms_ = 0;
 
     // Timestamp of the last VISIBLE output. The heartbeat fires when
     // (now - last_heartbeat_ms_) >= HEARTBEAT_INTERVAL_MS, and exists to
@@ -1316,14 +1446,17 @@ private:
     // a sign of activity from their perspective.
     int64_t last_heartbeat_ms_ = 0;
 
-    // Depth of the iteration currently in progress. Set at the top of each
-    // iteration in go(). Used in heartbeat messages and currmove output so
-    // the operator knows which depth is being searched.
+    // Depth of the iteration currently in progress. Set by begin_iteration(),
+    // at the top of each iteration of go() and of help(). The main thread's
+    // heartbeat, currmove and new-best lines print it, so the operator knows
+    // which depth is being searched, and it is the depth of the opinion an
+    // interrupted iteration leaves (record_interrupted()).
     int current_depth_ = 0;
 
-    // Total number of legal moves at the root for the current iteration.
-    // Set once per iteration before the move loop. Used to format currmove
-    // output as "move N / total" for context.
+    // Number of moves the search has at the root: its legal moves, or those
+    // the tablebases' ranking kept (go()). Set at the top of each iteration
+    // of go(). The "new best" info string prints it after the move's own
+    // place among the moves searched, as "move N/total".
     int root_move_count_ = 0;
 
     // Best move from the previous completed iteration of iterative deepening.
@@ -1332,6 +1465,46 @@ private:
     // each iteration, so the first alpha-raise would fire every depth without
     // this guard). Set at the end of each completed iteration in go().
     Move prev_best_move_ = MOVE_NONE;
+
+    // MultiPV (go(), search.cpp): with more than one line the main thread
+    // searches them one after another in every iteration. The first is the
+    // search of a single line, untouched; the k-th searches the root without
+    // the moves of the k-1 lines before it in that iteration, so its best
+    // is the best of the moves left. A line is one root move, its score --
+    // exact, at the iteration's depth --, the seldepth its search reached
+    // and its principal variation. lines_ holds the iteration's, prev_lines_
+    // the last completed iteration's (prev_line_count_ of them, 0 before the
+    // first): each line's aspiration window is centered on its score there,
+    // and a line after the first tries its move there first at the root
+    // (root_hint_). The two vectors are sized as the search begins, only
+    // when it reports more than one line; a single line leaves them empty,
+    // and the search as it was.
+    struct RootLine {
+        Move  move      = MOVE_NONE;
+        Score score     = 0;
+        int   seldepth  = 0;
+        int   pv_length = 0;
+        Move  pv[MAX_PLY] = {};
+    };
+    std::vector<RootLine> lines_;
+    std::vector<RootLine> prev_lines_;
+    int prev_line_count_ = 0;
+
+    // The line being searched, from 0: 0 for the first -- and always 0 for a
+    // single line and for the helpers --, k for the (k+1)-th. negamax()
+    // reads it at the root: a later line skips the root moves the lines
+    // before it took (root_line_taken()), tries root_hint_ first, stores no
+    // root entry in the TT and trains no correction there -- its result is
+    // the best of some of the moves, not the position's value --, does not
+    // reduce the root (IIR) for want of a TT move, and prints no "new best"
+    // line; aspiration_search() prints no window lines for it.
+    int  multipv_line_ = 0;
+    Move root_hint_    = MOVE_NONE;
+
+    // Whether root move m belongs to one of the lines before the one being
+    // searched (lines_[0] to lines_[multipv_line_ - 1]): its search leaves
+    // it out. Never true for the first line.
+    bool root_line_taken(Move m) const;
 
     // Counter for consecutive completed iterations where both the PV move
     // and score have been stable (same move, score change < 5cp).
@@ -1402,8 +1575,8 @@ private:
 
     // The per-search reset, at the start of go(), help() and
     // quiescence_value(): the node counters and the published count, the
-    // abort flag, the output timestamps, the iteration depth and root move
-    // count, the time-management tracking, the killers and countermoves
+    // abort flag, the heartbeat's timestamp, the iteration depth and root
+    // move count, the time-management tracking, the killers and countermoves
     // (cleared) and the butterfly history (halved, see history_). The node
     // limits are each search's own business.
     void reset_search_state();
@@ -1421,14 +1594,23 @@ private:
     void record_iteration(Move move, Score score, int depth);
     void record_interrupted(Move move);
 
+    // MultiPV (go()): lines_[k] from the search of line k just completed --
+    // root_best_move_, its score, the seldepth reached and the root's line
+    // (pv_table_[0], when it begins with that move; the move alone
+    // otherwise). print_lines() prints lines_[0] to lines_[count - 1], the
+    // iteration's at 'depth', as one block of info lines with "multipv".
+    void save_line(int k, Score score);
+    void print_lines(const Board& board, int count, int depth);
+
     // One iteration at the root: the search of 'depth' with the aspiration
     // window around 'previous', the last completed iteration's score --
-    // from depth 4 on and unless that score is a mate; the full window
-    // otherwise. The window widens on the failing side until the score
-    // falls inside it (search.cpp has the details). Returns the score;
-    // meaningless if the search was aborted (abort_search_). Counts the
-    // fail-highs in 'fail_highs', which the main thread's time management
-    // reads. Only the main thread logs the window's changes.
+    // from depth 4 on and unless that score is decisive, a mate or a
+    // tablebase result; the full window otherwise. The window widens on the
+    // failing side until the score falls inside it (search.cpp has the
+    // details). Returns the score; meaningless if the search was aborted
+    // (abort_search_). Counts the fail-highs in 'fail_highs', which the
+    // main thread's time management reads. Only the main thread logs the
+    // window's changes.
     Score aspiration_search(Board& board, int depth, Score previous,
                             int& fail_highs);
 
@@ -1468,6 +1650,13 @@ private:
     // Returns the score from the perspective of the side to move.
     //   ply     = distance from the root (0 at root, increases with each move)
     //   depth   = remaining depth to search (decreases toward 0)
+    //   in_check: whether the side to move is in check here (what
+    //             board.in_check() returns), which the caller knows or tests
+    //             once for the call: the move loop tests each child right
+    //             after its legality test and hands the answer to every
+    //             search of that child; after a null move it is false, and
+    //             the singular verification passes the node's own
+    //             (search.cpp).
     //   do_null = whether null move pruning is allowed at this node.
     //             Set to false for the node immediately after a null move to
     //             prevent two consecutive null moves (infinite loop / unsound pruning).
@@ -1486,17 +1675,19 @@ private:
     //             way. Internal iterative reductions and late move
     //             reductions read it.
     Score negamax(Board& board, Score alpha, Score beta, int depth, int ply,
-                  bool do_null = true, Move prev_move = MOVE_NONE,
-                  bool cut_node = false);
+                  bool in_check, bool do_null = true,
+                  Move prev_move = MOVE_NONE, bool cut_node = false);
 
     // Quiescence search: called at depth=0 to resolve tactical sequences.
     // Searches captures only until the position is "quiet".
     // Prevents the horizon effect (missing that a piece can be immediately recaptured).
     // Updates stats_.seldepth when it reaches a new maximum depth.
-    // A position in check goes to quiescence_evasions() instead.
+    // A position in check goes to quiescence_evasions() instead; in_check
+    // says whether this one is, from the caller, as negamax()'s does.
     // Probes the TT and stores its results at depth 0; returns the best
     // score it found (fail-soft), not alpha or beta in its place.
-    Score quiescence(Board& board, Score alpha, Score beta, int ply);
+    Score quiescence(Board& board, Score alpha, Score beta, int ply,
+                     bool in_check);
 
     // Quiescence search for a side in check, called by quiescence(): no
     // stand pat, every legal evasion searched (quiet ones included), the TT
@@ -1558,6 +1749,14 @@ private:
 constexpr int THREADS_DEFAULT = 1;
 constexpr int THREADS_MAX     = 1024;
 
+// The "MultiPV" UCI option: how many lines the search reports, the best
+// first (go(), search.cpp). Its default and its largest value, which the
+// option declares and the parser enforces (uci.cpp): MAX_MOVES, more than
+// any position has legal moves (218 at most). The lines a search reports
+// are never more than its root's moves.
+constexpr int MULTIPV_DEFAULT = 1;
+constexpr int MULTIPV_MAX     = MAX_MOVES;
+
 class Search {
 public:
     // No threads yet: main() creates the main thread (set_threads()) once
@@ -1596,14 +1795,27 @@ public:
     // The search of "go": hands it to the main thread and returns at once.
     // The main thread searches with every thread of the pool, prints the
     // info lines and, when the search is over -- under "go infinite" only
-    // once "stop" or "quit" has arrived -- bestmove. The limits come from
-    // TM, which the caller has set.
-    void start(const Board& board);
+    // once "stop" or "quit" has arrived, while pondering ("go ponder") only
+    // once "ponderhit" or "stop" has -- bestmove. The limits come from TM,
+    // which the caller has set. 'multipv' is the number of lines to report,
+    // the "MultiPV" option (1 to MULTIPV_MAX); 'report_ponder' whether
+    // bestmove names a move to ponder on, the "Ponder" option;
+    // 'search_moves' the root moves it may play ("go searchmoves"), legal
+    // moves of 'board', or none for every move.
+    void start(const Board& board, int multipv, bool report_ponder,
+               const MoveList& search_moves);
 
     // "stop": the search in progress must end (TM.stop), and a "go
-    // infinite" search that already ended may print its bestmove. Harmless
-    // with no search running: TM.reset() clears the flag before the next.
+    // infinite" or pondering search that already ended may print its
+    // bestmove. Harmless with no search running: TM.reset() clears the
+    // flag before the next.
     void stop();
+
+    // "ponderhit": the opponent played the move the search ponders on. The
+    // search goes on as any search, its limits counted from "go ponder"
+    // (TM.pondering cleared, timeman.h), or, if it ended while pondering,
+    // prints its bestmove now. Harmless without a pondering search.
+    void ponderhit();
 
     // Stops the search start() began, if one is running, and returns once
     // it has printed its bestmove: the signal-then-join of every command
@@ -1726,8 +1938,7 @@ private:
         return threads_[thread]->worker->opinion_;
     }
 
-    // The vote's offset: a fifth of a pawn. A seed for SPSA (1.9), like
-    // the search's other constants.
+    // The vote's offset: a fifth of a pawn.
     static constexpr int VOTE_SCORE_OFFSET = 20;
 
     // The correction history's position tables, shared by every worker of
@@ -1766,6 +1977,25 @@ private:
     // search()'s does not.
     bool report_bestmove_ = false;
 
+    // The number of lines the search in progress reports: start()'s
+    // argument, the "MultiPV" option; always 1 for search(), so the bench
+    // and "precision" search the same tree whatever the option says. The
+    // main thread reads it as its search begins (go()); with more than one
+    // line the helpers still search one, and do not vote.
+    int multipv_ = 1;
+
+    // Whether the search in progress finds a move to ponder on for its
+    // bestmove: start()'s argument, the "Ponder" option; never for
+    // search(). The main thread reads it as its search ends (go()).
+    bool report_ponder_ = false;
+
+    // The root moves the search in progress may play ("go searchmoves",
+    // uci.cpp): start()'s argument, none for every move; always none for
+    // search(). Set before the search starts, then read by every thread
+    // at the root (root_move_allowed()) and by the main thread as its
+    // search begins (go()), for the root's moves and the tables' ranking.
+    MoveList search_moves_;
+
     // The tablebase probes of the search in progress (syzygy.h; TABLEBASES
     // in negamax(), search.cpp), set by start() and search() and read by
     // every thread at every node. tb_cardinality_ is the most pieces a
@@ -1773,10 +2003,11 @@ private:
     // largest tables loaded or SyzygyProbeLimit, whichever is smaller --
     // set to 0 by the main thread, before the helpers start, when the
     // tables ranked the root by DTZ or not as a win (TABLEBASES AT THE ROOT
-    // in go()) --; for search() always 0, so the bench and "precision"
-    // search the same tree with tables or without. tb_probe_depth_ is
-    // SyzygyProbeDepth: the least depth at which a position with exactly
-    // tb_cardinality_ pieces is probed.
+    // in go()) --, and always 0 for a mate search ("go mate"), which the
+    // tables would hide mates from (start()); for search() always 0, so
+    // the bench and "precision" search the same tree with tables or
+    // without. tb_probe_depth_ is SyzygyProbeDepth: the least depth at
+    // which a position with exactly tb_cardinality_ pieces is probed.
     int tb_cardinality_ = 0;
     int tb_probe_depth_ = 0;
 
@@ -1788,8 +2019,10 @@ private:
     // bench and "precision", nor for a root outside the tables.
     Syzygy::RootRanking tb_root_;
 
-    // Whether the root's move m is searched: one of tb_root_'s moves, or
-    // any move when the tables did not rank the root.
+    // Whether the root's move m is searched. At a root the tables ranked,
+    // one of tb_root_'s moves -- which they chose among the moves of
+    // search_moves_ when it names any --; at any other, one of
+    // search_moves_, or any move when it is empty.
     bool root_move_allowed(Move m) const;
 
     // Whether the search in progress uses the tables -- its tree probes
@@ -1819,9 +2052,10 @@ private:
     // written only when a search is stopped.
     alignas(64) std::atomic<bool> helpers_stop_{false};
 
-    // Guards TM.stop for the main thread's wait under "go infinite": stop()
-    // sets the flag under this mutex and notifies, so the wait cannot miss
-    // it between its test and its sleep.
+    // Guards TM.stop and TM.pondering for the main thread's wait under "go
+    // infinite" and while pondering: stop() sets the one, ponderhit()
+    // clears the other, under this mutex, and notifies, so the wait cannot
+    // miss either between its test and its sleep.
     std::mutex              stop_mutex_;
     std::condition_variable stop_cv_;
 };
@@ -1836,9 +2070,10 @@ extern Search Searcher;
 // number]: int(LMR_BASE + ln(depth) * ln(move) / LMR_DIVISOR), 0 where
 // either is 0. Filled once at startup by init_lmr_table(); the search adds
 // its adjustments to the entry (search.cpp), and reads the last row for a
-// node the extensions took deeper than MAX_PLY - 1.
+// node the extensions took deeper than MAX_PLY - 1. One byte per entry, as
+// the values are small (search.cpp).
 
-extern int LMR_table[MAX_PLY][MAX_MOVES];
+extern int8_t LMR_table[MAX_PLY][MAX_MOVES];
 
 // Must be called once at startup (from main.cpp) to fill LMR_table.
 void init_lmr_table();

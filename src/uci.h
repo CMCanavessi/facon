@@ -1,5 +1,5 @@
 // =============================================================================
-// Last modified: 2026-10-23 13:08
+// Last modified: 2026-12-08 12:36
 // uci.h -- Universal Chess Interface protocol handler
 //
 // Reads commands from stdin line by line and dispatches them to the engine.
@@ -93,12 +93,46 @@
 //     search scales; "bench" alone keeps one thread.
 //   - "bench" searches to depth 25 by default, no longer 18, and takes the
 //     threads as a second plain number too ("bench 25 4").
+//
+// Facon 1.9 -- Vaina
+//   - run_bench() and cmd_bench() return whether the bench ran -- false when
+//     an option was refused --, so that the command-line bench can end with
+//     an exit code that says so (main.cpp).
+//   - Comments brought up to date with the commands: "setoption" names all
+//     five options and says that their names are matched without regard to
+//     case; "go" says that a depth, a movetime or a node count of 0 is
+//     reported and ignored; "perft" gives the range of its depth.
+//   - Comments of eval_ctx_ and "trace": evaluate() reads two caches of the
+//     evaluation context now, of pawn structures and of the kings' pawn
+//     terms (eval.h).
+//   - Comments of "eval" and "trace": the first prints each king's danger
+//     sums too, the second each king's counts of the king danger (eval.h).
+//   - Comments of "eval" and "trace": the first prints the complexity too,
+//     the second the position's counts of the complexity and the material
+//     its transform reads (eval.h).
+//   - Comment of "eval": it prints the verdict of the king and pawn against
+//     king bitbase too (kpk.h).
+//   - "spsa" (tune builds only, tune.h): prints the search's parameters as
+//     the list an SPSA tuner starts from.
+//   - The "Move Overhead" option: move_overhead_ holds it, and the comment
+//     of "setoption" names it.
+//   - The "UCI_Chess960" option: chess960_ holds it.
+//   - The "MultiPV" option: multipv_ holds it; search.h, now included,
+//     declares its default and its largest value.
+//   - Pondering: the "Ponder" option, which ponder_ holds, "go ponder" and
+//     the "ponderhit" command (cmd_ponderhit()). The comment of
+//     "setoption" names every option again: "MultiPV" and "UCI_Chess960"
+//     were missing from it.
+//   - Comment of "go": "mate" and "searchmoves".
 // =============================================================================
 
 #pragma once
 
 #include "board.h"
 #include "eval.h"   // EvalContext, held by value in eval_ctx_
+#include "timeman.h" // MOVE_OVERHEAD_DEFAULT, for move_overhead_
+#include "search.h"  // MULTIPV_DEFAULT, for multipv_
+#include <cstdint>
 #include <sstream>
 #include <string>
 
@@ -117,24 +151,52 @@ public:
     // threads, as the UCI "bench" command takes them) and return. Provided
     // as a public entry point so the binary can be invoked as
     // `./facon-X.Y bench [args]` without entering the UCI loop. Internally
-    // constructs an istringstream and dispatches to cmd_bench().
-    void run_bench(const std::string& args);
+    // constructs an istringstream and dispatches to cmd_bench(). Returns
+    // whether the bench ran: false when an option was refused (cmd_bench()
+    // has reported it and searched nothing).
+    bool run_bench(const std::string& args);
 
 private:
     // The current board position -- updated by "position" commands
     Board board_;
 
+    // The "Move Overhead" option's value, in milliseconds (timeman.h).
+    // cmd_go() copies it into the time manager before each search, on this
+    // thread, so a search never reads it while "setoption" changes it.
+    int64_t move_overhead_ = MOVE_OVERHEAD_DEFAULT;
+
+    // The "UCI_Chess960" option: whether the GUI plays Chess960. A
+    // "position" command reads its position under the rules it says
+    // (Board::set_fen(), Board::set_startpos()), and the position keeps
+    // them, along with the way castling is written (Board::move_to_uci());
+    // a change applies from the next "position".
+    bool chess960_ = false;
+
+    // The "MultiPV" option: how many lines a search reports, the best first
+    // (1 to MULTIPV_MAX, MULTIPV_DEFAULT by default, search.h). cmd_go()
+    // hands it to the search (Search::start()); a change applies from the
+    // next "go".
+    int multipv_ = MULTIPV_DEFAULT;
+
+    // The "Ponder" option: whether the GUI may ask the engine to ponder.
+    // Nothing in the search changes with it, the time manager included;
+    // with it on, bestmove names the move the engine would ponder on
+    // ("bestmove X ponder Y"), which the GUI needs to send "go ponder".
+    // cmd_go() hands it to the search (Search::start()); a change applies
+    // from the next "go".
+    bool ponder_ = false;
+
     // The search runs on the search's own threads (Searcher, search.h):
     // cmd_go() hands it over and returns, so the UCI loop keeps reading
-    // stdin (specifically "stop") while the engine is searching, and every
-    // command that must halt the search first stops it and waits for it
-    // (Searcher.stop_and_wait()).
+    // stdin (specifically "stop" and "ponderhit") while the engine is
+    // searching, and every command that must halt the search first stops
+    // it and waits for it (Searcher.stop_and_wait()).
 
     // Evaluation context of the UCI thread (see EvalContext in eval.h), used
     // by the debug commands "eval" and "trace" when they call evaluate() for
     // their fidelity checks. The search has a context of its own, so these
     // commands can run while a search is in progress without touching its
-    // pawn cache.
+    // caches.
     EvalContext eval_ctx_;
 
     // -------------------------------------------------------------------------
@@ -160,18 +222,33 @@ private:
     void cmd_position(std::istringstream& ss);
 
     // "go [wtime X] [btime X] [winc X] [binc X] [movetime X] [depth X]
-    //     [nodes X] [movestogo X] [infinite]"
+    //     [nodes X] [mate X] [movestogo X] [infinite] [ponder]
+    //     [searchmoves M1 M2 ...]"
     // A search still running from a previous "go" is stopped and waited for
     // first. Values are 64-bit; an invalid value is reported and ignored
-    // without affecting the rest of the command.
+    // without affecting the rest of the command, and so is a depth, a
+    // movetime, a node count or a mate of 0, which would limit nothing.
+    // "ponder" searches on the opponent's time, until "ponderhit" or
+    // "stop". "mate" looks for a mate in X moves; "searchmoves" restricts
+    // the root to the legal moves after it, up to the next keyword.
     void cmd_go(std::istringstream& ss);
 
     // "stop" -- abort the current search immediately
     void cmd_stop();
 
+    // "ponderhit" -- the opponent played the move the search ponders on:
+    // the search goes on as a normal one (Searcher.ponderhit())
+    void cmd_ponderhit();
+
     // "setoption name <name> value <value>" -- apply a configuration change:
-    // "Hash" (the transposition table's size) or "Threads" (the number of
-    // search threads)
+    // "Hash" (the transposition table's size), "Threads" (the number of
+    // search threads), "MultiPV" (the number of lines a search reports),
+    // "Ponder" (whether bestmove names a move to ponder on),
+    // "Move Overhead" (the time kept back on every move for it to reach
+    // the GUI), one of the Syzygy tablebases' three options: "SyzygyPath"
+    // (their folders), "SyzygyProbeDepth" and "SyzygyProbeLimit" (when the
+    // search probes them), or "UCI_Chess960" (whether the GUI plays
+    // Chess960). The name is matched without regard to case.
     void cmd_setoption(std::istringstream& ss);
 
     // "d" -- display the current board (debug command, not part of UCI spec)
@@ -180,21 +257,26 @@ private:
     // "eval" -- print the static evaluation of the current position broken
     // down by weight group and side (debug command, not part of UCI spec):
     // one row per group of eval_weights[], then the blend, material, mopup,
-    // endgame scale and the totals, and a check of that total against
-    // evaluate(), so the user can diagnose evaluation changes.
+    // the verdict of the king and pawn against king bitbase, endgame scale
+    // and the totals, each king's danger sums, the complexity of the
+    // position, and a check of that total against evaluate(), so the user
+    // can diagnose evaluation changes.
     void cmd_eval();
 
     // "trace" -- print the coefficient vector that trace_evaluate() produces
     // for the current position (debug command, not part of UCI spec), with
-    // each non-zero coefficient labelled by its weight group. Used to
+    // each non-zero coefficient labelled by its weight group, each king's
+    // counts of the king danger, the one group kept per king, and the
+    // position's counts of the complexity, with the material. Used to
     // inspect and validate the per-feature coefficient extraction that
     // external evaluation tooling consumes. The command also runs the
     // built-in fidelity check (evaluate() == score_from_trace()) and
     // reports the result; a mismatch means a bug in the trace, in the
-    // reconstruction, or in the pawn cache evaluate() reads.
+    // reconstruction, or in the caches evaluate() reads.
     void cmd_trace();
 
-    // "perft N" / "perft divide N" -- count leaf nodes to depth N.
+    // "perft N" / "perft divide N" -- count leaf nodes to depth N (1 to
+    // MAX_PLY - 1).
     // Not part of the UCI spec. Used to verify move generator correctness.
     // "perft N" prints total nodes and elapsed time.
     // "perft divide N" also prints the node count per first legal move.
@@ -209,8 +291,9 @@ private:
     // "bench N T" or "bench threads T" searches with T threads, to measure
     // scaling: its node count is not deterministic. In a FACON_DEBUG build it then
     // prints the search profile of the run, and leaves the run's pruning
-    // log for "precision".
-    void cmd_bench(std::istringstream& ss);
+    // log for "precision". Returns whether the bench ran: false when an
+    // option was refused, which is reported and nothing searched.
+    bool cmd_bench(std::istringstream& ss);
 
 #ifdef FACON_DEBUG
     // "profile" -- print the search profile accumulated since the last reset
@@ -227,6 +310,14 @@ private:
     // the UCI spec. A running search is stopped and waited for first; the
     // new searches use one thread.
     void cmd_precision();
+#endif
+
+#ifdef FACON_TUNE
+    // "spsa" -- print the search's parameters as the list an SPSA tuner
+    // starts from: name, type, value, range, step and learning rate, one
+    // line each, in OpenBench's format (uci.cpp). Tune builds only (tune.h);
+    // not part of the UCI spec.
+    void cmd_spsa();
 #endif
 };
 

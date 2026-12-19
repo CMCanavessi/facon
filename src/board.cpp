@@ -1,5 +1,5 @@
 // =============================================================================
-// Last modified: 2026-10-28 17:15
+// Last modified: 2026-12-07 15:05
 // board.cpp -- Board state implementation: FEN parsing, make/unmake, queries
 //
 // Facon 1.0 -- Oxido
@@ -118,6 +118,56 @@
 //   - has_repeated(): every position of the window is_repetition() looks
 //     over against the earlier ones of the same side to move, for the
 //     tablebases' ranking of the root.
+//
+// Facon 1.9 -- Vaina
+//   - move_to_san() disambiguates with the least that tells the moving piece
+//     from every other piece of its type that can reach the square: its
+//     file, if none of them stands on that file; else its rank, if none
+//     stands on that rank; else both. It used to add the file as soon as one
+//     of them stood on another file and the rank as soon as one stood on the
+//     same file, so with three such pieces it could write both where one
+//     was enough: with knights on b1, b5 and e4, "Nb1c3" for "N1c3".
+//   - print() builds its text in a string stream and writes it in one piece.
+//     It printed the hash on std::cout with std::setfill('0'), which stayed
+//     set: the columns that "eval" and "trace" printed after a "d" came out
+//     padded with zeros. It also flushes its output now.
+//   - attacked_by() removed: nothing called it.
+//   - game_ply removed (board.h): the constructor, both makes and both
+//     unmakes no longer maintain it.
+//   - Comment of push_history(): the repetition scans look back
+//     min(half_move_clock, plies_from_null) plies and stop at the first
+//     entry kept; it said the 50-move rule caps the clock at 100, which a
+//     FEN with a larger clock disproves.
+//   - unmake_move() runs the piece helpers without updating hash and
+//     pawn_hash, which it restores from StateInfo anyway: the XORs the
+//     helpers did on the way back were thrown away.
+//   - is_repetition() starts four plies back: no position can repeat two
+//     plies back, so a match there could only be two positions sharing a
+//     key, scored as a false draw.
+//   - Castling for Chess960 (board.h). set_fen() reads the castling field
+//     as standard FEN, X-FEN or Shredder-FEN, finds each right's rook, and
+//     works out the castling geometry; with its new chess960 argument off,
+//     only the standard geometry survives, as before. get_fen() writes
+//     X-FEN. make_move() and unmake_move() castle with any king and rook
+//     squares, taking both pieces off before placing either: the king may
+//     land on the rook's square, the rook on the king's, and the king may
+//     not move at all. The rights a move takes away come from the board's
+//     castling_mask, set up by set_fen(), instead of a fixed table.
+//   - make_move() looks up the rights a move takes away only while some
+//     are held, and changes the castling key in the hash only when they
+//     change. With no rights left -- most of a game -- it did two table
+//     lookups and two XORs that cancelled out.
+//   - Castling does not reset the half-move clock. It captures nothing,
+//     but in Chess960 the king may land on its own rook's square, which
+//     the test for a capture (a piece on the destination) would take for
+//     one.
+//   - move_to_san() tells O-O from O-O-O by the file the king lands on, not
+//     by the direction it moves, which in Chess960 can be either.
+//   - set_fen() keeps its chess960 argument in the board (board.h), and
+//     set_startpos() takes one to pass on. move_to_uci(), new, writes a
+//     move as UCI does in the position: castling as the king taking its
+//     rook in Chess960, as the king's move to its castling square in
+//     standard chess.
 // =============================================================================
 
 #include "board.h"
@@ -128,7 +178,9 @@
 #include <iomanip>
 #include <cstring>   // std::memmove() in push_history()
 #include <random>
-#include <algorithm> // std::max() in set_fen(), std::min() in is_repetition(), both in has_repeated()
+#include <algorithm> // std::max() in set_fen(), std::min() in
+                     // is_repetition(), both in has_repeated() and
+                     // rank_span()
 #include <cmath>     // std::abs() in make_move()
 
 // =============================================================================
@@ -175,6 +227,14 @@ namespace Zobrist {
 // calls into make_move() and unmake_move(). Inlined, a search executes
 // about 0.7% fewer instructions (0.9% in a rook endgame, where making and
 // unmaking moves is a larger share of the work) for about 5 KB more code.
+//
+// Their template argument says whether a call updates hash and pawn_hash,
+// the two keys StateInfo saves: UPDATE when a move is made or a position set
+// up, SKIP when unmake_move() runs the helpers in reverse -- it restores both
+// keys from the saved state afterwards, so XORing them first would be work
+// thrown away. Every other key and sum the helpers keep has no saved copy,
+// and the helpers undo their part of it on the way back either way.
+enum class SavedKeys { UPDATE, SKIP };
 
 // The keys over classes of pieces (minor_hash, major_hash, nonpawn_hash;
 // see board.h): XORs key -- the piece's piece_square entry, or for a move
@@ -194,13 +254,17 @@ namespace Zobrist {
 }
 
 // Place a piece on a square (square must be empty)
+template <SavedKeys K = SavedKeys::UPDATE>
 [[gnu::always_inline]] static inline void put_piece(Board& b, Piece p, Square s) {
     b.piece_on[s]            = p;
     b.pieces[type_of(p)]    |= square_bb(s);
     b.by_color[color_of(p)] |= square_bb(s);
-    b.hash ^= Zobrist::piece_square[p][s];
-    if (type_of(p) == PAWN)
-        b.pawn_hash ^= Zobrist::piece_square[p][s];
+    if constexpr (K == SavedKeys::UPDATE)
+        b.hash ^= Zobrist::piece_square[p][s];
+    if (type_of(p) == PAWN) {
+        if constexpr (K == SavedKeys::UPDATE)
+            b.pawn_hash ^= Zobrist::piece_square[p][s];
+    }
     else
         piece_class_keys(b, p, Zobrist::piece_square[p][s]);
     // The piece joins its side's sums: its material value, and the
@@ -213,14 +277,18 @@ namespace Zobrist {
 }
 
 // Remove the piece on a square (square must be occupied)
+template <SavedKeys K = SavedKeys::UPDATE>
 [[gnu::always_inline]] static inline void remove_piece(Board& b, Square s) {
     Piece p = b.piece_on[s];
     b.piece_on[s]             = NO_PIECE;
     b.pieces[type_of(p)]    &= ~square_bb(s);
     b.by_color[color_of(p)] &= ~square_bb(s);
-    b.hash ^= Zobrist::piece_square[p][s];
-    if (type_of(p) == PAWN)
-        b.pawn_hash ^= Zobrist::piece_square[p][s];
+    if constexpr (K == SavedKeys::UPDATE)
+        b.hash ^= Zobrist::piece_square[p][s];
+    if (type_of(p) == PAWN) {
+        if constexpr (K == SavedKeys::UPDATE)
+            b.pawn_hash ^= Zobrist::piece_square[p][s];
+    }
     else
         piece_class_keys(b, p, Zobrist::piece_square[p][s]);
     // The piece leaves its side's sums: exactly the entries put_piece()
@@ -233,6 +301,7 @@ namespace Zobrist {
 }
 
 // Move a piece from one square to another (destination must be empty)
+template <SavedKeys K = SavedKeys::UPDATE>
 [[gnu::always_inline]] static inline void move_piece(Board& b, Square from, Square to) {
     Piece    p    = b.piece_on[from];
     Bitboard mask = square_bb(from) | square_bb(to);
@@ -240,11 +309,15 @@ namespace Zobrist {
     b.piece_on[to]            = p;
     b.pieces[type_of(p)]    ^= mask;
     b.by_color[color_of(p)] ^= mask;
-    b.hash ^= Zobrist::piece_square[p][from];
-    b.hash ^= Zobrist::piece_square[p][to];
+    if constexpr (K == SavedKeys::UPDATE) {
+        b.hash ^= Zobrist::piece_square[p][from];
+        b.hash ^= Zobrist::piece_square[p][to];
+    }
     if (type_of(p) == PAWN) {
-        b.pawn_hash ^= Zobrist::piece_square[p][from];
-        b.pawn_hash ^= Zobrist::piece_square[p][to];
+        if constexpr (K == SavedKeys::UPDATE) {
+            b.pawn_hash ^= Zobrist::piece_square[p][from];
+            b.pawn_hash ^= Zobrist::piece_square[p][to];
+        }
     }
     else
         piece_class_keys(b, p, Zobrist::piece_square[p][from]
@@ -282,7 +355,15 @@ Board::Board() {
     // No pieces, so both sides' material and piece-square sums are zero.
     for (int c = 0; c < 2; c++) psq[c] = PsqAccumulator{ 0, 0, 0 };
     history_ply      = 0;
-    game_ply         = 0;
+    // No castling rights, so no castling geometry: no rook, no squares,
+    // and every square keeps all rights (a move takes none away).
+    for (int i = 0; i < 4; i++) {
+        castling_rook[i]  = NO_SQUARE;
+        castling_empty[i] = 0;
+        castling_safe[i]  = 0;
+    }
+    for (int s = 0; s < 64; s++) castling_mask[s] = ALL_CASTLING;
+    chess960 = false;  // standard chess until set_fen() says otherwise
 }
 
 // =============================================================================
@@ -351,6 +432,16 @@ static bool can_capture_en_passant(const Board& b, Square ep, Color capturer) {
 // The two move counters are optional (EPD-style records omit them); when
 // absent they keep their defaults, 0 and 1.
 //
+// The castling field is "-" or one letter per right, White's in capitals,
+// in any of three notations, which may be mixed:
+//   - K, Q, k, q (standard FEN and X-FEN): the right on the king's side or
+//     the queen's side of the king. Its rook is the outermost rook of that
+//     color on that side, on the back rank.
+//   - A to H, a to h (Shredder-FEN, and X-FEN when the castling rook is not
+//     the outermost one): the right whose rook stands on that file of the
+//     back rank, on the side of the king it is on.
+// So "KQkq" and "HAha" name the same rights in standard chess.
+//
 // The FEN comes from outside the engine (a GUI, a test file, a tuning
 // dataset), so nothing in it is trusted. It is parsed onto a scratch board
 // and checked, and only a position the engine can search safely replaces
@@ -374,9 +465,12 @@ static bool can_capture_en_passant(const Board& b, Square ep, Color capturer) {
 // Two harmless inconsistencies are normalized instead of rejected, as
 // other engines do, because tools often export them:
 //
-//   - A castling right whose king or rook is not on its original square
-//     is dropped. Kept, it would let the generator produce a castling move
-//     that moves pieces which are not there.
+//   - A castling right whose king or rook is not where the right needs
+//     them is dropped: the king on its back rank, and a rook of its color
+//     on that side of it (on the file named, for a file letter); with
+//     chess960 off, also the king on the e-file and the rook in the corner.
+//     Kept, it would let the generator produce a castling move that moves
+//     pieces which are not there.
 //   - An en passant square that does not describe a double push that just
 //     happened (wrong rank for the side to move, no enemy pawn in front of
 //     it, or the square or the pawn's origin occupied) is dropped.
@@ -434,7 +528,20 @@ static std::string fen_rank_reason(int rank) {
     return "rank " + std::to_string(rank + 1) + " does not have 8 squares";
 }
 
-bool Board::set_fen(const std::string& fen, std::string* error) {
+// The squares of a rank from a to b, both included, given in either order;
+// a and b must be on the same rank. The castling geometry (step 10 below)
+// is built from such spans: a king's or a rook's way to its castling
+// square.
+static Bitboard rank_span(Square a, Square b) {
+    const int low  = std::min(int(a), int(b));
+    const int high = std::max(int(a), int(b));
+    Bitboard span = 0;
+    for (int s = low; s <= high; s++) span |= square_bb(Square(s));
+    return span;
+}
+
+bool Board::set_fen(const std::string& fen, std::string* error,
+                    bool chess960) {
     // --- 0. Split into fields: four required, two optional counters ---
     // Whitespace-separated tokens. A seventh token is rejected as soon as
     // it appears (it would not fit the array, and no valid FEN has one).
@@ -514,25 +621,21 @@ bool Board::set_fen(const std::string& fen, std::string* error) {
     else if (field[1] == "b") b.side_to_move = BLACK;
     else return fen_fail(error, "side to move must be w or b");
 
-    // --- 3. Castling rights: "-" or each of K, Q, k, q at most once ---
-    // Only the syntax is checked here; whether each right is still
-    // possible on this board is decided in step 10.
-    uint8_t rights = NO_CASTLING;
+    // --- 3. Castling rights: "-", or letters naming rights ---
+    // K, Q, k, q, A to H and a to h, each at most once (see the notations
+    // above). Only the syntax is checked here: which right a letter names,
+    // and whether that right is still possible on this board, depends on
+    // where the kings and rooks stand, and is decided in step 10.
+    std::string castling_letters;
     if (field[2] != "-") {
         for (char c : field[2]) {
-            // Map the letter to its right; anything else maps to
-            // NO_CASTLING and is rejected below.
-            uint8_t r = (c == 'K') ? WHITE_KINGSIDE
-                      : (c == 'Q') ? WHITE_QUEENSIDE
-                      : (c == 'k') ? BLACK_KINGSIDE
-                      : (c == 'q') ? BLACK_QUEENSIDE
-                      : NO_CASTLING;
+            const bool known = c == 'K' || c == 'Q' || c == 'k' || c == 'q'
+                            || (c >= 'A' && c <= 'H')
+                            || (c >= 'a' && c <= 'h');
             // Unknown letter, or a letter already seen ("KK").
-            if (r == NO_CASTLING || (rights & r))
+            if (!known || castling_letters.find(c) != std::string::npos)
                 return fen_fail(error, "bad castling field");
-            // The | of two uint8_t is an int; the cast keeps the field's
-            // type (and keeps -Wconversion builds quiet).
-            rights = uint8_t(rights | r);
+            castling_letters += c;
         }
     }
 
@@ -598,17 +701,91 @@ bool Board::set_fen(const std::string& fen, std::string* error) {
     if (b.is_attacked(b.king_square(them), us))
         return fen_fail(error, "side not to move is in check");
 
-    // --- 10. Normalize castling rights ---
-    // A right survives only with its king and rook on their original
-    // squares (e1/h1, e1/a1, e8/h8, e8/a8). The masks are cast back to
-    // uint8_t because ~ promotes its operand to int.
-    if (b.piece_on[E1] != W_KING) rights &= uint8_t(~(WHITE_KINGSIDE | WHITE_QUEENSIDE));
-    if (b.piece_on[H1] != W_ROOK) rights &= uint8_t(~WHITE_KINGSIDE);
-    if (b.piece_on[A1] != W_ROOK) rights &= uint8_t(~WHITE_QUEENSIDE);
-    if (b.piece_on[E8] != B_KING) rights &= uint8_t(~(BLACK_KINGSIDE | BLACK_QUEENSIDE));
-    if (b.piece_on[H8] != B_ROOK) rights &= uint8_t(~BLACK_KINGSIDE);
-    if (b.piece_on[A8] != B_ROOK) rights &= uint8_t(~BLACK_QUEENSIDE);
+    // --- 10. Castling rights: resolve, normalize, set up the geometry ---
+    // Each letter is resolved to a right and its rook. K and Q (k and q)
+    // take the outermost rook of their color on that side of the king,
+    // found by scanning the back rank from the corner inward; a file letter
+    // takes the rook on that file, and the side of the king it stands on
+    // says which right the letter names. A letter is dropped -- its right
+    // is stale -- when the king is off its back rank or the rook it names
+    // is not there; with chess960 off, also when the king is not on the
+    // e-file or the rook not in its corner, the only castling standard
+    // chess has. Two letters that name the same right ("KH" with the rook
+    // on h1) make the field malformed, as "KK" does; 'named' keeps that
+    // test the same whichever letter comes first. The | and the ~ of
+    // uint8_t values are ints, hence the casts back.
+    uint8_t rights = NO_CASTLING;
+    uint8_t named  = NO_CASTLING;
+    for (char c : castling_letters) {
+        const Color  col  = (c >= 'a') ? BLACK : WHITE;
+        const char   up   = (col == BLACK) ? char(c - 'a' + 'A') : c;
+        const int    back = (col == WHITE) ? 0 : 7;  // the color's back rank
+        const Square king = b.king_square(col);
+        const Piece  rook = make_piece(col, ROOK);
+        if (rank_of(king) != back) continue;  // no castling off the back rank
+
+        Square rook_sq = NO_SQUARE;
+        if (up == 'K') {
+            // The outermost rook on the king's right: from the h-file in.
+            for (int f = 7; f > file_of(king) && rook_sq == NO_SQUARE; f--)
+                if (b.piece_on[make_square(f, back)] == rook)
+                    rook_sq = make_square(f, back);
+        }
+        else if (up == 'Q') {
+            // The outermost rook on the king's left: from the a-file in.
+            for (int f = 0; f < file_of(king) && rook_sq == NO_SQUARE; f++)
+                if (b.piece_on[make_square(f, back)] == rook)
+                    rook_sq = make_square(f, back);
+        }
+        else {
+            // The rook on the file named. On the king's own file stands the
+            // king, so such a letter names no rook and is dropped below.
+            const Square s = make_square(up - 'A', back);
+            if (b.piece_on[s] == rook) rook_sq = s;
+        }
+        if (rook_sq == NO_SQUARE) continue;  // no such rook: stale
+
+        const bool    kingside = file_of(rook_sq) > file_of(king);
+        const int     i        = 2 * col + (kingside ? 0 : 1);
+        const uint8_t r        = uint8_t(1 << i);
+        if (named & r) return fen_fail(error, "bad castling field");
+        named = uint8_t(named | r);
+        if (!chess960 && (   file_of(king) != 4
+                          || file_of(rook_sq) != (kingside ? 7 : 0)))
+            continue;  // not standard castling
+        rights = uint8_t(rights | r);
+        b.castling_rook[i] = rook_sq;
+    }
     b.castling_rights = rights;
+
+    // The castling geometry of every right kept (see board.h). The squares
+    // that must be empty are those the king and the rook cover on their
+    // way, destinations included, but their own; those that must not be
+    // attacked are the ones the king covers but its own, plus the one it
+    // lands on in any case. The masks: the king's square takes away both
+    // rights of its color, the rook's square its own right. In standard
+    // chess this gives, for White, f1 and g1 empty and safe for O-O, b1,
+    // c1 and d1 empty and c1 and d1 safe for O-O-O, and the masks of e1,
+    // a1 and h1 (for Black, the same on the eighth rank): the rules as
+    // they always were.
+    for (int i = 0; i < 4; i++) {
+        if (!(rights & (1 << i))) continue;
+        const Color    col     = Color(i / 2);
+        const Square   king    = b.king_square(col);
+        const Square   rook    = b.castling_rook[i];
+        const Square   king_to = CASTLING_KING_TO[i];
+        const Square   rook_to = CASTLING_ROOK_TO[i];
+        const Bitboard both    = square_bb(king) | square_bb(rook);
+        b.castling_empty[i] = (  rank_span(king, king_to)
+                               | rank_span(rook, rook_to)) & ~both;
+        b.castling_safe[i]  = (rank_span(king, king_to) & ~square_bb(king))
+                            | square_bb(king_to);
+        b.castling_mask[king] &= uint8_t(~(3 << (2 * col)));
+        b.castling_mask[rook] &= uint8_t(~(1 << i));
+    }
+    // The rules the position was read under, kept for the way castling is
+    // written in UCI (move_to_uci()).
+    b.chess960 = chess960;
 
     // --- 11. Normalize the en passant square ---
     // It survives only if it describes a double push the opponent just
@@ -678,14 +855,31 @@ std::string Board::get_fen() const {
     // --- 2. Side to move ---
     fen += (side_to_move == WHITE) ? " w " : " b ";
 
-    // --- 3. Castling rights ---
+    // --- 3. Castling rights (X-FEN) ---
+    // In the order K, Q, k, q. A right is written K or Q (k or q) when its
+    // rook is the outermost rook of its color on that side of the king --
+    // what set_fen() reads those letters as --, and as the file of its rook
+    // otherwise, a capital for White. In standard chess the castling rook
+    // is in the corner, so the field is KQkq or part of it, as ever.
     if (castling_rights == NO_CASTLING) {
         fen += '-';
     } else {
-        if (castling_rights & WHITE_KINGSIDE)  fen += 'K';
-        if (castling_rights & WHITE_QUEENSIDE) fen += 'Q';
-        if (castling_rights & BLACK_KINGSIDE)  fen += 'k';
-        if (castling_rights & BLACK_QUEENSIDE) fen += 'q';
+        for (int i = 0; i < 4; i++) {
+            if (!(castling_rights & (1 << i))) continue;
+            const Color    col      = Color(i / 2);
+            const Square   rook     = castling_rook[i];
+            const bool     kingside = (i % 2 == 0);
+            const Square   corner   = make_square(kingside ? 7 : 0,
+                                                  rank_of(rook));
+            // Rooks of the color beyond this one, toward the corner.
+            const Bitboard beyond   = rank_span(rook, corner)
+                                    & ~square_bb(rook)
+                                    & piece_bb(col, ROOK);
+            char letter = beyond ? char('A' + file_of(rook))
+                                 : (kingside ? 'K' : 'Q');
+            if (col == BLACK) letter = char(letter - 'A' + 'a');
+            fen += letter;
+        }
     }
 
     // --- 4. En passant square ---
@@ -703,9 +897,11 @@ std::string Board::get_fen() const {
     return fen;
 }
 
-void Board::set_startpos() {
-    // A constant, valid FEN: set_fen() cannot fail here.
-    bool ok = set_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
+void Board::set_startpos(bool chess960) {
+    // A constant, valid FEN: set_fen() cannot fail here. Its castling is
+    // standard under either rules; chess960 decides only how it is written.
+    bool ok = set_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"
+                      " w KQkq - 0 1", nullptr, chess960);
     assert(ok);
     (void)ok;
 }
@@ -759,30 +955,6 @@ Bitboard Board::all_attackers_to(Square s, Bitboard occ) const {
          | (rook_attack(s, occ)    & (pieces[ROOK]   | pieces[QUEEN]));
 }
 
-// Returns a bitboard of ALL squares attacked by color 'c'.
-// Used in king safety evaluation (eval.cpp). Available for future use
-// in mobility scoring and other positional terms.
-Bitboard Board::attacked_by(Color c) const {
-    Bitboard result = 0;
-    Bitboard occ    = occupancy();
-
-    // Pawns: batch shift is faster than a per-square loop
-    result |= pawn_attacks_bb(c, piece_bb(c, PAWN));
-
-    Bitboard knights = piece_bb(c, KNIGHT);
-    while (knights) result |= knight_attack(pop_lsb(knights));
-
-    result |= king_attack(king_square(c));
-
-    Bitboard diag = piece_bb(c, BISHOP) | piece_bb(c, QUEEN);
-    while (diag) result |= bishop_attack(pop_lsb(diag), occ);
-
-    Bitboard straight = piece_bb(c, ROOK) | piece_bb(c, QUEEN);
-    while (straight) result |= rook_attack(pop_lsb(straight), occ);
-
-    return result;
-}
-
 // Returns true if the side to move's king is currently in check.
 bool Board::in_check() const {
     return is_attacked(king_square(side_to_move), ~side_to_move);
@@ -791,23 +963,12 @@ bool Board::in_check() const {
 // =============================================================================
 // MAKE MOVE
 // =============================================================================
-
-// Castling rights update mask indexed by square.
-// When a piece moves FROM or TO a castling-relevant square, we AND the current
-// castling rights with this mask to revoke the affected right(s).
-// Squares not involved in castling have mask 15 (0b1111 = keep all rights).
-static const uint8_t CASTLING_RIGHTS_MASK[64] = {
-    // a1                          e1 (white king)              h1
-    uint8_t(~WHITE_QUEENSIDE), 15, 15, 15, uint8_t(~(WHITE_KINGSIDE|WHITE_QUEENSIDE)), 15, 15, uint8_t(~WHITE_KINGSIDE),
-    15, 15, 15, 15, 15, 15, 15, 15,
-    15, 15, 15, 15, 15, 15, 15, 15,
-    15, 15, 15, 15, 15, 15, 15, 15,
-    15, 15, 15, 15, 15, 15, 15, 15,
-    15, 15, 15, 15, 15, 15, 15, 15,
-    15, 15, 15, 15, 15, 15, 15, 15,
-    // a8                          e8 (black king)              h8
-    uint8_t(~BLACK_QUEENSIDE), 15, 15, 15, uint8_t(~(BLACK_KINGSIDE|BLACK_QUEENSIDE)), 15, 15, uint8_t(~BLACK_KINGSIDE)
-};
+// The castling rights a move takes away are looked up in the board's
+// castling_mask (board.h), by the move's from-square and to-square: a move
+// of the king, or of a castling rook, or a capture on a castling rook's
+// square, loses the rights that piece carries. set_fen() fills the mask in
+// for the squares of the position's castling geometry, which in standard
+// chess are e1, a1 and h1 (e8, a8, h8).
 
 // =============================================================================
 // HISTORY PUSH (with compaction)
@@ -818,17 +979,20 @@ static const uint8_t CASTLING_RIGHTS_MASK[64] = {
 // can ever write past the end of history[].
 //
 // Discarding old entries is safe by construction:
-//   - Repetition detection scans back at most half_move_clock plies, and
-//     the fifty-move rule caps that at 100 -- far inside the kept window.
-//     Positions older than the last irreversible move cannot repeat anyway.
+//   - Repetition detection scans back at most min(half_move_clock,
+//     plies_from_null) plies: 100 or fewer while the fifty-move rule is
+//     observed, far inside the kept window. Positions older than the last
+//     irreversible move cannot repeat anyway. The clock itself has no
+//     bound -- a FEN may carry any value --, so both scans also stop at the
+//     first entry kept (is_repetition() and has_repeated() never index
+//     below 0): a scan that wanted more than the window keeps misses a
+//     repetition that old, and reads nothing it should not.
 //   - unmake_move()/unmake_null_move() pop relative to history_ply. A live
 //     search holds at most MAX_PLY pending frames, all among the newest
 //     entries; the static_assert in board.h guarantees they survive the
 //     compaction (their indices shift, but shift consistently, and nothing
 //     outside this struct holds pointers or absolute indices into the
 //     array).
-//   - game_ply is a pure counter, not an index; it keeps reporting the true
-//     game length.
 //
 // Cost: one predictable branch per push. The memmove itself (16 KB:
 // HISTORY_COMPACT_KEEP entries of 32 bytes) runs once every
@@ -854,7 +1018,6 @@ void Board::make_move(Move m) {
     st.plies_from_null = plies_from_null;
     st.hash            = hash;
     st.pawn_hash       = pawn_hash;
-    game_ply++;
     plies_from_null++;  // one more ply since the last null move
 
     Square   from = from_sq(m);
@@ -864,8 +1027,11 @@ void Board::make_move(Move m) {
     Color    us   = side_to_move;
     Color    them = ~us;
 
-    // Reset half-move clock on pawn moves or captures; increment otherwise
-    if (type_of(pc) == PAWN || piece_on[to] != NO_PIECE)
+    // Reset half-move clock on pawn moves or captures; increment otherwise.
+    // Castling captures nothing, though in Chess960 the square its king
+    // lands on may hold the castling rook (king f1, rook g1, O-O).
+    if (   type_of(pc) == PAWN
+        || (piece_on[to] != NO_PIECE && mt != CASTLING))
         half_move_clock = 0;
     else
         half_move_clock++;
@@ -912,20 +1078,37 @@ void Board::make_move(Move m) {
         move_piece(*this, from, to);
     }
     else if (mt == CASTLING) {
-        // King: e1->g1 or e1->c1 (White), e8->g8 or e8->c8 (Black)
-        // Rook: h1->f1 or a1->d1 (White), h8->f8 or a8->d8 (Black)
-        bool   kingside  = (to > from);
-        Square rook_from = (us == WHITE) ? (kingside ? H1 : A1) : (kingside ? H8 : A8);
-        Square rook_to   = (us == WHITE) ? (kingside ? F1 : D1) : (kingside ? F8 : D8);
-        move_piece(*this, from, to);
-        move_piece(*this, rook_from, rook_to);
+        // The king lands on the g-file or the c-file (to), the rook next to
+        // it on the f-file or the d-file, wherever the two started: e1 and
+        // h1 in standard chess, anywhere on the back rank in Chess960. Both
+        // pieces leave before either lands, because in Chess960 the king
+        // may land on its rook's square (king f1, rook g1, O-O), the rook
+        // on the king's (king d1, rook c1, O-O-O), and the king may not move
+        // at all (from == to). The keys and the sums end up as two
+        // move_piece() calls would leave them.
+        const int    i         = castling_index(to);
+        const Square rook_from = castling_rook[i];
+        const Square rook_to   = CASTLING_ROOK_TO[i];
+        remove_piece(*this, from);
+        remove_piece(*this, rook_from);
+        put_piece(*this, pc, to);
+        put_piece(*this, make_piece(us, ROOK), rook_to);
     }
 
-    // Revoke any castling rights affected by this move
-    hash ^= Zobrist::castling[castling_rights];
-    castling_rights &= CASTLING_RIGHTS_MASK[from];
-    castling_rights &= CASTLING_RIGHTS_MASK[to];
-    hash ^= Zobrist::castling[castling_rights];
+    // Revoke any castling rights affected by this move. With none left --
+    // most of a game -- there is nothing to look up; with some, the key in
+    // the hash changes only if they do. (The hash always carries the key of
+    // the current rights, "none" included; see set_fen().)
+    if (castling_rights) {
+        const uint8_t rights = uint8_t(  castling_rights
+                                       & castling_mask[from]
+                                       & castling_mask[to]);
+        if (rights != castling_rights) {
+            hash ^= Zobrist::castling[castling_rights];
+            hash ^= Zobrist::castling[rights];
+            castling_rights = rights;
+        }
+    }
 
     // Flip side to move
     side_to_move = them;
@@ -942,7 +1125,6 @@ void Board::make_move(Move m) {
 
 void Board::unmake_move(Move m) {
     StateInfo& st = history[--history_ply];
-    game_ply--;
 
     // The side that made the move is now ~side_to_move
     side_to_move  = ~side_to_move;
@@ -956,42 +1138,46 @@ void Board::unmake_move(Move m) {
     if (side_to_move == BLACK)
         full_move_number--;
 
-    // Restore piece positions first. move_piece/put_piece/remove_piece also
-    // XOR hash and pawn_hash incrementally, but both are overwritten from st
-    // below, so those side effects are discarded. What matters here is the
-    // rest of what the helpers update: the bitboards, piece_on, psq and the
-    // keys over classes of pieces. Running them in reverse undoes
-    // make_move()'s calls entry by entry: those keys get back exactly their
-    // value before the move (each XOR is undone by the same XOR), and so
-    // does psq (integer sums). Neither needs a saved copy.
+    // Restore piece positions first. hash and pawn_hash are restored from st
+    // below, so the helpers leave them alone here (SavedKeys::SKIP). What
+    // they do update is the rest: the bitboards, piece_on, psq and the keys
+    // over classes of pieces. Running them in reverse undoes make_move()'s
+    // calls entry by entry: those keys get back exactly their value before
+    // the move (each XOR is undone by the same XOR), and so does psq
+    // (integer sums). Neither needs a saved copy.
+    constexpr SavedKeys K = SavedKeys::SKIP;
     if (mt == NORMAL) {
-        move_piece(*this, to, from);
+        move_piece<K>(*this, to, from);
         if (st.captured_piece != NO_PIECE)
-            put_piece(*this, st.captured_piece, to);
+            put_piece<K>(*this, st.captured_piece, to);
     }
     else if (mt == PROMOTION) {
-        remove_piece(*this, to);
-        put_piece(*this, make_piece(us, PAWN), from);
+        remove_piece<K>(*this, to);
+        put_piece<K>(*this, make_piece(us, PAWN), from);
         if (st.captured_piece != NO_PIECE)
-            put_piece(*this, st.captured_piece, to);
+            put_piece<K>(*this, st.captured_piece, to);
     }
     else if (mt == EN_PASSANT) {
-        move_piece(*this, to, from);
+        move_piece<K>(*this, to, from);
         Square cap_sq = (us == WHITE) ? Square(to - 8) : Square(to + 8);
-        put_piece(*this, make_piece(them, PAWN), cap_sq);
+        put_piece<K>(*this, make_piece(them, PAWN), cap_sq);
     }
     else if (mt == CASTLING) {
-        bool   kingside  = (to > from);
-        Square rook_from = (us == WHITE) ? (kingside ? H1 : A1) : (kingside ? H8 : A8);
-        Square rook_to   = (us == WHITE) ? (kingside ? F1 : D1) : (kingside ? F8 : D8);
-        move_piece(*this, to, from);
-        move_piece(*this, rook_to, rook_from);
+        // make_move() in reverse: both pieces off their castling squares,
+        // then back on their own (the squares may overlap; see there). The
+        // geometry has not changed since: the rook is the same.
+        const int    i         = castling_index(to);
+        const Square rook_from = castling_rook[i];
+        const Square rook_to   = CASTLING_ROOK_TO[i];
+        remove_piece<K>(*this, rook_to);
+        remove_piece<K>(*this, to);
+        put_piece<K>(*this, make_piece(us, ROOK), rook_from);
+        put_piece<K>(*this, make_piece(us, KING), from);
     }
 
-    // Restore all irreversible state from the history entry.
-    // hash is restored LAST so that the piece-operation XORs above (which
-    // also touch hash incrementally) are completely overridden -- the saved
-    // hash is always correct and requires no manual reversal.
+    // Restore all irreversible state from the history entry, hash and
+    // pawn_hash included: the saved keys are always correct and need no
+    // manual reversal.
     ep_square       = st.ep_square;
     castling_rights = st.castling_rights;
     half_move_clock = st.half_move_clock;
@@ -1019,7 +1205,6 @@ void Board::make_null_move() {
     // remember.
     st.pawn_hash       = pawn_hash;
     st.captured_piece  = NO_PIECE;
-    game_ply++;
 
     // A new repetition window starts: below this null move, is_repetition()
     // compares with no position older than the one this pass creates.
@@ -1044,7 +1229,6 @@ void Board::make_null_move() {
 
 void Board::unmake_null_move() {
     StateInfo& st   = history[--history_ply];
-    game_ply--;
 
     ep_square       = st.ep_square;
     castling_rights = st.castling_rights;
@@ -1093,8 +1277,15 @@ bool Board::is_legal(Move m) const {
 // =============================================================================
 // Returns true if the current position has appeared before in the line that
 // led to it. We step back through the history 2 plies at a time (same side
-// to move) and compare Zobrist hashes, at most
-// min(half_move_clock, plies_from_null) plies back:
+// to move), from four plies back, and compare Zobrist hashes.
+//
+// Four plies back is the shortest cycle that can repeat a position: two
+// plies back, the side to move still had a piece on the square its last
+// move left, and the opponent's reply cannot put one of that side's pieces
+// there -- so a match two plies back could only be two different positions
+// sharing a key, which would score a false draw.
+//
+// The scan reaches at most min(half_move_clock, plies_from_null) plies back:
 //
 //   - half_move_clock: a capture or a pawn move cannot be undone, so no
 //     position from before the last one can come back.
@@ -1116,7 +1307,7 @@ bool Board::is_legal(Move m) const {
 
 bool Board::is_repetition() const {
     const int window = std::min(half_move_clock, plies_from_null);
-    for (int i = history_ply - 2;
+    for (int i = history_ply - 4;
          i >= 0 && i >= history_ply - window;
          i -= 2)
     {
@@ -1148,6 +1339,23 @@ bool Board::has_repeated() const {
 }
 
 // =============================================================================
+// MOVE TO UCI
+// =============================================================================
+// The move as UCI writes it in this position (see board.h). Only castling
+// depends on the position: under the rules of Chess960 it is written as
+// the king taking its own rook -- the square of the right's rook, from the
+// castling geometry, as the destination --, and in standard chess as
+// types.h writes every move, the king's square and the one it lands on.
+
+std::string Board::move_to_uci(Move m) const {
+    if (chess960 && move_type(m) == CASTLING) {
+        const Square rook = castling_rook[castling_index(to_sq(m))];
+        return ::move_to_uci(::make_move(from_sq(m), rook));
+    }
+    return ::move_to_uci(m);
+}
+
+// =============================================================================
 // MOVE TO SAN
 // =============================================================================
 // Converts a move to Standard Algebraic Notation.
@@ -1161,11 +1369,15 @@ bool Board::has_repeated() const {
 //   Check:       appended "+"
 //   Checkmate:   appended "#"
 //
-// Disambiguation: if two pieces of the same type can both reach the
-// destination square legally, we append:
-//   - the from-file if the files differ ("Rae1" vs "Rfe1")
-//   - the from-rank if the files are the same ("R1e3" vs "R3e3")
-//   - both if files and ranks both differ (rare, only in triple-ambiguity)
+// Disambiguation: when other pieces of the same type can also reach the
+// destination square legally, the notation adds the least that tells the
+// moving piece from every one of them (PGN standard, 8.2.3.4):
+//   - its from-file, if none of the others stands on that file ("Rae1"
+//     with the other rook on f1);
+//   - else its from-rank, if none of the others stands on that rank ("R1e3"
+//     with the other rook on e5);
+//   - else both ("Qa1b2", with queens on a1, a3 and c1: one shares the
+//     file, another the rank).
 
 std::string Board::move_to_san(Move m) const {
     Square    from = from_sq(m);
@@ -1177,8 +1389,10 @@ std::string Board::move_to_san(Move m) const {
     std::string san;
 
     // --- Castling ---
+    // Told by the file the king lands on: in Chess960 a king may castle
+    // queenside moving right (from b1), or castle without moving.
     if (mt == CASTLING)
-        san = (to > from) ? "O-O" : "O-O-O";
+        san = (file_of(to) == 6) ? "O-O" : "O-O-O";
 
     // --- Pawn ---
     else if (pt == PAWN) {
@@ -1199,9 +1413,12 @@ std::string Board::move_to_san(Move m) const {
         static const char piece_char[] = " PNBRQK";
         san += piece_char[pt];
 
-        // Disambiguation: find other legal moves by the same piece type to 'to'
-        bool need_file = false;
-        bool need_rank = false;
+        // Disambiguation: find the other pieces of the same type that can
+        // move to 'to' legally (the other candidates), and whether any of
+        // them shares the moving piece's file, or its rank.
+        bool other_candidate = false;  // there is at least one
+        bool shares_file     = false;  // one of them stands on from's file
+        bool shares_rank     = false;  // one of them stands on from's rank
         MoveList all;
         generate_all_moves(*this, all);
         for (int i = 0; i < all.count; i++) {
@@ -1213,15 +1430,21 @@ std::string Board::move_to_san(Move m) const {
             if (!is_legal(other))           continue;  // illegal move
 
             // Another piece of the same type can reach 'to' legally
-            if (file_of(other_from) != file_of(from))
-                need_file = true;   // files differ: disambiguate by file
-            else
-                need_rank = true;   // same file: disambiguate by rank
+            other_candidate = true;
+            if (file_of(other_from) == file_of(from)) shares_file = true;
+            if (rank_of(other_from) == rank_of(from)) shares_rank = true;
         }
 
-        if (need_file) san += char('a' + file_of(from));
-        if (need_rank) san += char('1' + rank_of(from));
-        if (cap)       san += 'x';
+        if (other_candidate) {
+            // The file tells the moving piece from every other candidate
+            // when none of them shares it; when one does, the rank is tried
+            // the same way, and written alone if it suffices. When one
+            // candidate shares the file and another the rank, neither is
+            // enough alone, and both are written.
+            if (!shares_file || shares_rank) san += char('a' + file_of(from));
+            if (shares_file)                 san += char('1' + rank_of(from));
+        }
+        if (cap) san += 'x';
         san += char('a' + file_of(to));
         san += char('1' + rank_of(to));
     }
@@ -1255,19 +1478,31 @@ void Board::print() const {
         ".", "p", "n", "b", "r", "q", "k", "."
     };
 
-    std::cout << "\n  +-----------------+\n";
+    // The text is built in a string stream and written in one piece. The
+    // hash goes out in hexadecimal, padded with zeros to 16 digits, and a
+    // stream keeps those settings (std::hex until std::dec, the fill
+    // character for good) after the value is printed. Set on std::cout, the
+    // fill character would stay '0', and every column printed later with
+    // std::setw -- those of "eval" and "trace" -- would come out padded with
+    // zeros instead of spaces. On this local stream the settings end with
+    // it; and std::cout, which the search threads print their lines to,
+    // receives the whole text in one write.
+    std::ostringstream out;
+    out << "\n  +-----------------+\n";
     for (int rank = 7; rank >= 0; rank--) {
-        std::cout << "  " << (rank + 1) << "| ";
+        out << "  " << (rank + 1) << "| ";
         for (int file = 0; file < 8; file++) {
             Square s = make_square(file, rank);
-            std::cout << piece_str[piece_on[s]] << " ";
+            out << piece_str[piece_on[s]] << " ";
         }
-        std::cout << "|\n";
+        out << "|\n";
     }
-    std::cout << "  +-----------------+\n";
-    std::cout << "    a b c d e f g h\n\n";
-    std::cout << "  FEN:          " << get_fen() << "\n";
-    std::cout << "  Side to move: " << (side_to_move == WHITE ? "White" : "Black") << "\n";
-    std::cout << "  Hash:         0x" << std::hex << std::setw(16)
-              << std::setfill('0') << hash << std::dec << "\n\n";
+    out << "  +-----------------+\n";
+    out << "    a b c d e f g h\n\n";
+    out << "  FEN:          " << get_fen() << "\n";
+    out << "  Side to move: " << (side_to_move == WHITE ? "White" : "Black") << "\n";
+    // 16 hexadecimal digits: the 64 bits of the key, leading zeros included.
+    out << "  Hash:         0x" << std::hex << std::setw(16)
+        << std::setfill('0') << hash << std::dec << "\n\n";
+    std::cout << out.str() << std::flush;
 }

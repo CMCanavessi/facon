@@ -1,5 +1,5 @@
 // =============================================================================
-// Last modified: 2026-10-09 08:12
+// Last modified: 2026-12-07 11:50
 // movegen.cpp -- Pseudo-legal move generation
 //
 // Generates moves in three stages (see movegen.h), each piece by piece:
@@ -67,6 +67,24 @@
 //     its discoverers found through between_bb -- and the checks of
 //     promotions, en passant and castling, worked out on the occupancy
 //     after the move.
+//
+// Facon 1.9 -- Vaina
+//   - Castling for Chess960: generate_castling() and is_pseudo_legal()
+//     read the castling geometry the board keeps (board.h) instead of the
+//     squares of standard chess, through one test both share,
+//     can_castle(). The squares the king crosses and the one it lands on
+//     are tested for attacks with the castling rook off the board: in
+//     Chess960 the rook can stand between an enemy rook or queen and those
+//     squares, and castling takes it out of the way. The square it lands
+//     on is tested even when the king does not move. Standard chess gets
+//     the same moves as before.
+//   - generate_castling() checks the side's castling rights before
+//     in_check(), which looks up attacks on the king: with no right left,
+//     most of a game, it answers at once. is_pseudo_legal() does the same.
+//   - gives_check_special(): a castling move's check is looked for with the
+//     rook taken from wherever it stood, the side told by the file the
+//     king lands on. The reason no other piece can give check is restated
+//     so that it holds in Chess960 as well.
 // =============================================================================
 
 #include "movegen.h"
@@ -317,43 +335,71 @@ static void generate_king_moves(const Board& board, List& moves,
 // =============================================================================
 // CASTLING
 // =============================================================================
-// Requirements:
-//   1. Castling right for this side/direction is still available
-//   2. All squares between king and rook are empty
-//   3. King is not currently in check
-//   4. King does not cross or land on a square attacked by the opponent
-// The king and the rook are on their original squares whenever the right is
-// held: set_fen() drops a right whose pieces are elsewhere, and make_move()
-// clears it when either piece moves or the rook is captured.
+// A side may castle with one of its rights -- whose king and rook may stand
+// on any files of the back rank in Chess960, see the castling geometry in
+// board.h -- when:
+//   1. it still holds the right;
+//   2. every square the king and the rook cross or land on is empty, but
+//      the two pieces' own squares (castling_empty);
+//   3. the king is not in check;
+//   4. no enemy piece attacks a square the king crosses, or the one it
+//      lands on (castling_safe).
+// While the right is held, the king and the rook stand where the geometry
+// was worked out for them: set_fen() drops a right whose pieces are
+// elsewhere, and make_move() clears it when either piece moves or the rook
+// is captured.
+//
+// Rule 4 is tested with the castling rook off the board. In Chess960 the
+// rook can stand between an enemy rook or queen and the king's way, and
+// castling takes it out of the way: with the king on d1, the rook on b1 and
+// an enemy queen on a1, O-O-O puts the king on c1, where the queen sees it
+// through b1 -- and with the rook still on b1, c1 would not count as
+// attacked. For the same reason the square the king lands on is tested
+// even when it is the king's own: king c1, rook b1, queen a1, and O-O-O
+// leaves the king where it is, in check. This refuses nothing the rules
+// allow: whenever taking the rook off uncovers an attack on the king's
+// way, the square the king lands on is attacked too, and still is once
+// the rook has moved. In standard chess the rook stands in a corner, with
+// no square behind it, and taking it off changes no attack.
+
+// The two castling rights of each color, as a CastlingRights mask.
+constexpr uint8_t COLOR_RIGHTS[2] = {
+    WHITE_KINGSIDE | WHITE_QUEENSIDE, BLACK_KINGSIDE | BLACK_QUEENSIDE
+};
+
+// Rules 2 and 4 for right i of the side to move (rights are indexed as in
+// board.h). Rules 1 and 3 are the caller's: generate_castling() tests them
+// once for both of the side's rights.
+static bool can_castle(const Board& board, int i) {
+    const Bitboard occ = board.occupancy();
+    if (occ & board.castling_empty[i]) return false;
+
+    // Rule 4, with the castling rook taken off (see above).
+    const Bitboard without_rook = occ ^ square_bb(board.castling_rook[i]);
+    const Bitboard enemies      = board.all_pieces(~board.side_to_move);
+    Bitboard safe = board.castling_safe[i];
+    while (safe)
+        if (board.all_attackers_to(pop_lsb(safe), without_rook) & enemies)
+            return false;
+    return true;
+}
 
 template <typename List>
 static void generate_castling(const Board& board, List& moves) {
-    if (board.in_check()) return;  // Cannot castle out of check
+    const Color   us     = board.side_to_move;
+    const uint8_t rights = uint8_t(board.castling_rights & COLOR_RIGHTS[us]);
 
-    Color us   = board.side_to_move;
-    Color them = ~us;
+    // Rules 1 and 3, the rights first: with none left, as for most of a
+    // game, that answers without looking up attacks on the king.
+    if (!rights || board.in_check()) return;  // cannot castle out of check
 
-    if (us == WHITE) {
-        if ((board.castling_rights & WHITE_KINGSIDE) &&
-            board.is_empty(F1) && board.is_empty(G1) &&
-            !board.is_attacked(F1, them) && !board.is_attacked(G1, them))
-            moves.add(make_move(E1, G1, CASTLING));
-
-        if ((board.castling_rights & WHITE_QUEENSIDE) &&
-            board.is_empty(D1) && board.is_empty(C1) && board.is_empty(B1) &&
-            !board.is_attacked(D1, them) && !board.is_attacked(C1, them))
-            moves.add(make_move(E1, C1, CASTLING));
-    } else {
-        if ((board.castling_rights & BLACK_KINGSIDE) &&
-            board.is_empty(F8) && board.is_empty(G8) &&
-            !board.is_attacked(F8, them) && !board.is_attacked(G8, them))
-            moves.add(make_move(E8, G8, CASTLING));
-
-        if ((board.castling_rights & BLACK_QUEENSIDE) &&
-            board.is_empty(D8) && board.is_empty(C8) && board.is_empty(B8) &&
-            !board.is_attacked(D8, them) && !board.is_attacked(C8, them))
-            moves.add(make_move(E8, C8, CASTLING));
-    }
+    // Kingside first, then queenside, the order the moves always had. A
+    // castling move is the king's, from its square to the g-file or the
+    // c-file (see CASTLING_KING_TO in board.h); the board knows the rook.
+    const Square king = board.king_square(us);
+    for (int i = 2 * us; i <= 2 * us + 1; i++)
+        if ((rights & (1 << i)) && can_castle(board, i))
+            moves.add(make_move(king, CASTLING_KING_TO[i], CASTLING));
 }
 
 // =============================================================================
@@ -535,17 +581,23 @@ bool gives_check_special(const Board& board, const CheckInfo& ci, Move m) {
 
     default: {
         // Castling. The king gives no check of its own, and the move
-        // uncovers none from another slider: the rook's corner is the end
-        // of every line through it, and the king's square lies inside only
-        // one line, its back rank, where on the rook's side of the king
-        // there is nothing but empty squares and the rook. So only the rook
-        // can give check, from its new square, with both pieces moved.
+        // uncovers none from another slider. Every square it empties or
+        // fills is on the back rank, which ends every file and diagonal
+        // through it, so the rank is the only line it could open; and along
+        // the rank, the first piece on one side of a square the move
+        // empties is the king or the rook on its new square -- the squares
+        // in between are the empty ways the two took -- so no line through
+        // it runs from another of our pieces to the enemy king. This holds
+        // wherever the king and the rook started (Chess960). So only the
+        // rook can give check, from its new square, with both pieces moved.
+        // The rook comes from the board's castling geometry, and the side
+        // from the file the king lands on (castling_index(), board.h).
         assert(move_type(m) == CASTLING);
-        const bool     kingside  = to > from;
-        const Square   rook_from = (us == WHITE) ? (kingside ? H1 : A1)
-                                                 : (kingside ? H8 : A8);
-        const Square   rook_to   = (us == WHITE) ? (kingside ? F1 : D1)
-                                                 : (kingside ? F8 : D8);
+        const int      i         = castling_index(to);
+        const Square   rook_from = board.castling_rook[i];
+        const Square   rook_to   = CASTLING_ROOK_TO[i];
+        // Both pieces leave before either lands (the squares may overlap
+        // in Chess960; see make_move()).
         const Bitboard occ = (  board.occupancy() ^ square_bb(from)
                               ^ square_bb(rook_from))
                            | square_bb(to) | square_bb(rook_to);
@@ -578,30 +630,19 @@ bool is_pseudo_legal(const Board& board, Move m) {
     Square from = from_sq(m);
     Square to   = to_sq(m);
 
-    // Castling: the generator produces exactly four encodings, from the
-    // king's original square, under the conditions of generate_castling().
+    // Castling: the generator produces at most two such moves, from the
+    // king's square to the g-file or the c-file of its back rank, under
+    // the rules of generate_castling(), tested here in the same order.
     if (type == CASTLING) {
-        if (board.in_check()) return false;
-        if (us == WHITE) {
-            if (m == make_move(E1, G1, CASTLING))
-                return (board.castling_rights & WHITE_KINGSIDE) &&
-                       board.is_empty(F1) && board.is_empty(G1) &&
-                       !board.is_attacked(F1, them) && !board.is_attacked(G1, them);
-            if (m == make_move(E1, C1, CASTLING))
-                return (board.castling_rights & WHITE_QUEENSIDE) &&
-                       board.is_empty(D1) && board.is_empty(C1) && board.is_empty(B1) &&
-                       !board.is_attacked(D1, them) && !board.is_attacked(C1, them);
-        } else {
-            if (m == make_move(E8, G8, CASTLING))
-                return (board.castling_rights & BLACK_KINGSIDE) &&
-                       board.is_empty(F8) && board.is_empty(G8) &&
-                       !board.is_attacked(F8, them) && !board.is_attacked(G8, them);
-            if (m == make_move(E8, C8, CASTLING))
-                return (board.castling_rights & BLACK_QUEENSIDE) &&
-                       board.is_empty(D8) && board.is_empty(C8) && board.is_empty(B8) &&
-                       !board.is_attacked(D8, them) && !board.is_attacked(C8, them);
-        }
-        return false;
+        if (from != board.king_square(us)) return false;
+        const int kingside  = 2 * us;      // the side's two rights,
+        const int queenside = 2 * us + 1;  // indexed as in board.h
+        const int i = (to == CASTLING_KING_TO[kingside])  ? kingside
+                    : (to == CASTLING_KING_TO[queenside]) ? queenside
+                    : -1;
+        if (i < 0) return false;
+        return (board.castling_rights & (1 << i))
+            && !board.in_check() && can_castle(board, i);
     }
 
     // Every other move starts from a square holding one of our pieces.

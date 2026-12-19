@@ -1,11 +1,18 @@
 // =============================================================================
-// Last modified: 2026-10-04 22:12
+// Last modified: 2026-11-12 13:50
 // bitboard.cpp -- Bitboard initialization and attack table generation
 //
 // At startup, init_bitboards() fills every attack table used by the engine.
 // Sliding-piece (bishop/rook) lookups use magic bitboards. The magic numbers
 // are hardcoded constants (see HARDCODED MAGIC NUMBERS below), so startup only
 // fills the attack tables from them, with no search.
+//
+// Facon 1.0 -- Oxido
+//   - Initial implementation: init_bitboards() fills the pawn, knight and
+//     king attack tables, the bishop and rook magic tables -- their magic
+//     numbers found at every startup by a randomized search with a fixed
+//     seed -- and between_bb and line_bb; print_bitboard() draws a bitboard
+//     for debugging.
 //
 // Facon 1.3 -- Yunque
 //   - isatty()-gated init message: only printed when stderr is a terminal,
@@ -33,19 +40,36 @@
 //     used to be filled with no check at all, so a future edit of a mask or
 //     a constant could corrupt slider attacks silently. Release builds are
 //     unchanged.
+//
+// Facon 1.9 -- Vaina
+//   - print_bitboard() removed: nothing called it.
+//   - The headers and the macro that only the offline search for magic
+//     numbers uses (<algorithm>, <iostream>, <random>, <vector>, and
+//     IS_STDERR_INTERACTIVE with the system header it needs) are included
+//     and defined under FACON_REGENERATE_MAGICS, like the search itself. The
+//     normal build compiled them for nothing.
+//   - Header: the 1.0 section, which this file lacked, added.
 // =============================================================================
 
 #include "bitboard.h"
-#include <iostream>
-#include <random>
-#include <vector>
-#include <algorithm>
-#ifdef _WIN32
-#  include <io.h>
-#  define IS_STDERR_INTERACTIVE() (_isatty(_fileno(stderr)))
-#else
-#  include <unistd.h>
-#  define IS_STDERR_INTERACTIVE() (isatty(fileno(stderr)))
+
+// What only the offline search for magic numbers needs (MAGIC NUMBER FINDER,
+// below): the containers and the random numbers of the search itself, and
+// the progress message it prints on stderr when stderr is a terminal. The
+// normal build compiles none of this.
+#ifdef FACON_REGENERATE_MAGICS
+#  include <algorithm>  // std::fill -- the search's scratch table
+#  include <cstdio>     // stderr, fileno() -- the terminal test below
+#  include <iostream>   // std::cerr -- the progress message
+#  include <random>     // std::mt19937_64 -- the candidates
+#  include <vector>     // std::vector -- the occupancies and their attacks
+#  ifdef _WIN32
+#    include <io.h>
+#    define IS_STDERR_INTERACTIVE() (_isatty(_fileno(stderr)))
+#  else
+#    include <unistd.h>
+#    define IS_STDERR_INTERACTIVE() (isatty(fileno(stderr)))
+#  endif
 #endif
 
 // =============================================================================
@@ -474,24 +498,4 @@ void init_bitboards() {
             // Squares not on a shared ray: between_bb and line_bb stay zero
         }
     }
-}
-
-// =============================================================================
-// DEBUG UTILITY
-// =============================================================================
-
-void print_bitboard(Bitboard bb, const std::string& label) {
-    if (!label.empty())
-        std::cout << "  " << label << "\n";
-    std::cout << "  +-----------------+\n";
-    for (int rank = 7; rank >= 0; rank--) {
-        std::cout << "  " << (rank + 1) << "| ";
-        for (int file = 0; file < 8; file++) {
-            Square s = make_square(file, rank);
-            std::cout << (test_bit(bb, s) ? "X " : ". ");
-        }
-        std::cout << "|\n";
-    }
-    std::cout << "  +-----------------+\n";
-    std::cout << "    a b c d e f g h\n\n";
 }

@@ -1,7 +1,119 @@
 # Changelog
-<!-- Last modified: 2026-11-03 13:20 -->
+<!-- Last modified: 2026-12-19 11:40 -->
 
 All notable changes to Facon will be documented here.
+
+---
+
+## [1.9] "Vaina" -- 2026-12-19
+
+The evaluation release. It rewrites most of the hand-crafted
+evaluation -- mobility, threats, king danger, pawn structure, passed
+pawns, minor pieces and rooks, the complexity of the position, and the
+king and pawn against king ending known exactly --, fits its weights,
+and tunes the search's parameters by SPSA. It also fixes what a full
+audit of 1.8 found, corrects the time management, and adds Chess960
+(Double Fischer Random included), MultiPV, pondering, `go searchmoves`,
+`go mate` and a `Move Overhead` option. Approximately **+140 Elo over
+1.8**; direct self-play vs 1.8: **+210.49 Elo** (n=10000, +/- 5.80) at
+10+0.1.
+
+As in 1.8, every change was added alone and measured in self-play
+against the previous accepted build, most by an SPRT at 10+0.1, and
+kept only if it measured well; corrections stay when they measure
+neutral. Each new evaluation item came in twice: first with weights set
+by hand, then with its groups of weights fitted alone, every other
+weight held, and it was judged by the fitted build. Four checkpoint
+matches against 1.8 kept the accumulated total honest: +9.49 (n=5750)
+after the first corrections, +85.97 (n=800), +123.14 (n=6380) and
++125.94 (n=10000) during the evaluation work. The changes that measured
+negative or neutral, and those dropped after their fit, are listed at
+the end of this section.
+
+### Robustness
+
+- **Node counts** (`search.cpp`, `search.h`): a node that the main search handed to quiescence at depth 0 was counted by both, so the nodes and nps the engine reports were too high by a fifth to a quarter, depending on the depth, and `go nodes N` stopped that much early. Each node is counted once now. The tree is the same; the counts printed, the bench's totals included, are smaller.
+- **Option names** (`uci.cpp`): matched without regard to case, as the UCI specification asks: `setoption name hash value 64` sets `Hash`. A name in another case was ignored in silence.
+- **`go depth 0`, `go movetime 0` and `go nodes 0`** (`uci.cpp`): reported as invalid and ignored, like any other value that cannot be used. A 0 read as "not given", so the search ran without the limit the command seemed to set.
+- **`SyzygyPath` ending in a separator** (`syzygy.cpp`): the separators at the end are dropped before the path reaches Pyrrhic, which counted one folder too many for such a list and read past the end of its copy of the text looking for it.
+- **A single legal move** (`search.cpp`): searched to depth 1 before it is played, so that its info line gives a real score where it gave a placeholder `score cp 0`, which match runners that adjudicate by score read as a real one. A single move the tablebases keep is still played at once, with their verdict.
+- **The move of an interrupted iteration** (`search.cpp`, `search.h`): a root move that had beaten alpha before a fail-high of the aspiration window is no longer played once the search after the fail-high finds it below alpha. It was, whenever the search stopped before another move beat alpha: about one stop in 4,750. The tree is the same.
+- **A search stopped inside depth 1** (`search.cpp`): no longer printed as a completed depth 1 with the 0 the aborted search returned; its summary says that no iteration completed, and the move played is the same as before.
+- **`perft`** (`uci.cpp`): tests legality as the search does, with the same counts and about thirty times faster. Its depth is read from 1 to 255, with one message for anything else, where the old parser overflowed on numbers above 2,147,483,647.
+- **The command-line `bench`** (`main.cpp`, `uci.h`, `uci.cpp`): exits with code 1 when it refuses one of its options, where it exited with 0, as after a bench that ran.
+- **Output** (`search.cpp`, `board.cpp`, `uci.cpp`): the "new best" line only for a move that beat alpha; the aspiration window's lines print a mate as `mate 2`, not `+28997cp`; the singular verification no longer leaves its line behind, which a node that then failed low passed to its parent as the tail of its line; a line's first move is printed even when it repeats a position of the game, where the line was left empty; `d` no longer leaves the columns of a later `eval` or `trace` padded with zeros; SAN is disambiguated with the least that tells the moving piece apart (`N1c3`, not `Nb1c3`).
+
+### Time management
+
+- **`go movetime`** (`timeman.cpp`): searches the time asked less the move overhead, and at least half of it, with no grace before the limit: 900 ms for `go movetime 1000`, 51 ms for `go movetime 100`, and the whole of it with no overhead. It searched 0.9 times the time less 100 ms: 801 ms and 1 ms.
+- **Repeating controls** (`timeman.h`, `timeman.cpp`): with `movestogo`, the soft limit is 0.7 of the time left over the moves to go, plus three quarters of the increment, and the hard limit keeps sudden death's proportion to it, within 90% of the time left and what the later moves of the period need; the complex position path does not apply. The old cap of two fifths of the clock left up to 60% of it unused at the control: with 60 s and one move to go, the hard limit was 24.0 s, and it is 53.9 s.
+- **The end of the clock** (`timeman.cpp`): the grace before the hard limit is at most half of it. With a limit of 100 ms or less the grace took all of it, and the last 1.5 s of a game without increment went at 2 ms a move; with 1.4 s left, a move now takes 38 ms.
+- **`Move Overhead`** (`uci.h`, `uci.cpp`, `timeman.h`, `timeman.cpp`): a new option, 0 to 5000 ms, 100 by default -- the margin for the communication with the GUI that the time manager always kept, now adjustable.
+- No game was lost on time in the tests of these changes (16 games at 10+0, 8 at 40/60 and 13 at 40/120). At 10+0.1 the engine plays as before except in the last second of the clock, so these changes were not measured by self-play there.
+
+### Speed
+
+- **Fewer instructions, the same tree** (`movepick.h`, `movepick.cpp`, `search.h`, `search.cpp`, `board.h`, `board.cpp`, `eval.cpp`): `see_ge()` in place of `see()` -- whether an exchange reaches a threshold, answered as soon as that is settled --; whether the side to move is in check, passed down by the caller; the reduction table in bytes; the repetition scan from four plies back; unmake without the hash updates it threw away; the length of the game's history kept beside the state every move touches; the evaluation's weight pairs packed in one 64-bit integer, so that a term costs one multiplication and one addition; each side's passed pawns kept in the pawn cache. The same tree; about 15.7% fewer instructions on the bench and 10% more nodes per second. **About +17 Elo** (n=1740).
+- **The kings' pawn terms cached, tropism from a table** (`eval.h`, `eval.cpp`): each king's shelter and storm kept in a second cache of the evaluation context, under the pawns' key mixed with that king's square; tropism reads a piece's bucket from a table of every pair of squares, built when the program is compiled. The same scores; about 15% fewer instructions on the bench at depth 11.
+- With every new term in it, an evaluation costs 14% fewer instructions than 1.8's (2,423 against 2,830).
+
+### Search -- correctness
+
+- **The null move does not cut on a decisive score** (`search.cpp`, `search.h`): when the search after the pass returned a mate or a tablebase result at or above beta, the node returned beta, which could be the edge of an aspiration window widened that far: the root then reported a mate that no line had (`mate 169` in a position with a mate in 11), and the time manager cut its time as for a mate found. Such a node is searched now; a decisive result after a pass can also rest on a zugzwang the pass creates. Neutral (-1.67 over 13,970 games), and kept as a correction.
+- **Mate distance pruning** (`search.cpp`): at every node but the root, the window is narrowed to what the node can reach -- no better than mating at the next ply, no worse than being mated at the node itself --, and a node with nothing left of it returns at once. Without a mate score in the window it changes no decision; with one, on 240 positions with a mate searched to depth 16, the tree shrinks to a sixth, every mate still found. 1.8 had screened the test alone and dropped it.
+- **No pruning before a line that does not lose** (`search.cpp`): late move pruning and futility pruning skip quiet moves only once the node has a line that does not lose by force. While every move searched had been mated they pruned the defenses, and the node returned a mate against that no search had proved, kept in the transposition table as a bound: 43 nodes on the bench at depth 16, 536 at depth 22. Neutral (-1.22 over 9,120 games), and kept as a correction.
+- The checkpoint after these three corrections and the first robustness fixes: **+9.49** over 1.8 (n=5750, +/- 5.69).
+- **Internal iterative reductions and futility's bound** (`search.h`, `search.cpp`): the reduction applies when the node has no move from the transposition table, not only when it has no entry -- an entry without a move gives the move ordering no hint either --; and a node that prunes quiet moves by futility returns at least their bound, the static evaluation plus the margin.
+
+### Evaluation
+
+- **Mobility by number of squares** (`eval.h`, `eval.cpp`): each knight, bishop, rook and queen scores the weight pair of the number of squares it reaches, from its kind's table, in place of one weight per square. The squares counted leave out those an enemy pawn attacks, as before, and those of our own pawns that are blocked or still on their second or third rank, and of our king and queens; the squares of our other pieces count now. A piece pinned to its king counts only its moves along the pin.
+- **Threats by attacker and victim** (`eval.h`, `eval.cpp`): each enemy piece a side attacks, and each enemy pawn it attacks that the enemy does not hold, scores once -- by the cheapest kind of piece attacking it, its own kind, and whether its square is held. New terms score loose pawns, restricted squares, the squares from which a knight or a slider would hit the enemy queen, and overloaded defenders. They replace 1.7's six threat families. Mobility and threats, fitted together: **about +39 Elo** (n=1250). With weights set by hand they had read +3.88 (n=2060) and -1.48 (n=6820): the fit was what they lacked.
+- **King danger** (`eval.h`, `eval.cpp`, `uci.h`, `uci.cpp`): a new kind of weight group, whose terms add up to a sum of their own for each king, which a transform turns into a penalty: the square of the sum over 1024 in the middlegame, the sum over 16 in the endgame. The sum gathers the enemy pieces that reach the king zone and their attacks on it, the weak squares next to the king, the safe and the unsafe checks, a missing enemy queen, pins and discovered checks, the enemy's attacks on the king's flank, our knights and bishops in the zone, and the open files at the king; a king has a sum only when two enemy pieces reach its zone, or one does and the enemy still has a queen. It replaces both layers of king safety. Shelter and storm count only the pawns on the king's rank or ahead of it -- the pawns a king had left behind sheltered it --, and a storm pawn that one of ours blocks has weights of its own. `eval` prints each king's danger sums. **About +13 Elo** (n=4010).
+- **Pawn structure** (`eval.h`, `eval.cpp`): pawns side by side and defended pawns, each by rank; isolated and backward pawns exposed on their file; weak levers, the pawns two enemy pawns attack and none of ours defends; pawn islands. All of them in the pawn cache. **About +21 Elo** (n=2406).
+- **Passed pawns in play** (`eval.h`, `eval.cpp`): every term by the passer's rank -- each king's distance to the square in front of it; that square held by an enemy piece, or safe to advance to; the whole path to promotion safe; the rook or queen behind it, of either side --, and candidate passers. They replace 1.6's passed-pawn refinement. **About +29 Elo** (n=1806).
+- **Minor pieces and rooks** (`eval.h`, `eval.cpp`): a knight one jump from an outpost that a pawn of its side defends; a knight or bishop behind a pawn of its side, or blocking an enemy pawn; a bishop's pawns on its colour, and the fixed ones among them; a bishop on a long diagonal that sees the centre; rooks defending each other along a file and along a rank; a rook trapped by its own king; and the seventh rank only for a rook with enemy pawns on it or the enemy king on its back rank. **About +6 Elo** (n=11300).
+- **Complexity** (`eval.h`, `eval.cpp`, `uci.h`, `uci.cpp`): a third kind of weight group, for the whole position: the pawns on the board, pawns on both flanks, no pieces but pawns, and a constant make one sum, added to the size of the endgame value or taken from it, but never past zero. `eval` prints it. **About +9 Elo** (n=6098).
+- **King and pawn against king, known exactly** (`kpk.h`, `kpk.cpp`, `eval.h`, `eval.cpp`, `main.cpp`, `CMakeLists.txt`): a bitbase of every such position, worked out at startup in about 14 ms (24 KB). A won position gets a bonus of 200 for the side with the pawn, a drawn one is scaled almost to 0. Checked against the Syzygy tables on all 662,704 legal positions: no difference. Measured without tablebases, +2.11 over 12,200 games, and kept.
+- **Every weight fitted together** (`eval.cpp`): after the items, all of the evaluation's weights were fitted at once, from their values; the folded material moved most, from the middlegame to the endgame. **About +32 Elo** (n=1506).
+- The evaluation has 1,336 weights, where 1.8's had 946.
+
+### Search -- parameters
+
+- **The tune build** (`tune.h`, `search.h`, `search.cpp`, `uci.h`, `uci.cpp`, `CMakeLists.txt`): with the CMake option `FACON_TUNE`, off by default, the search's 50 parameters become UCI spin options, each with its range and its step, and a `spsa` command prints them as the list an SPSA tuner starts from. The binary's name and its version string end in `-tune`. The normal build was left unchanged by it, down to its machine code.
+- **The search's parameters tuned** (`search.h`, `search.cpp`): all 50 -- of the pruning, the reductions, the singular extension, the aspiration window, the history and the correction history -- take the values of an SPSA tune of all of them together, rounded. The aspiration window went from 50 to 25; reverse futility reaches depth 4, at 83 per ply; the null move starts at depth 2 and internal iterative reductions at depth 3; ProbCut reduces by 5, from depth 6; futility is 47 plus 52 per ply; late move reductions take two plies more at expected cut nodes and no less for a move that gives check. The bench at depth 25 takes 30% fewer nodes. **About +55 Elo** (n=928), the largest gain of the release.
+
+### Chess960
+
+- **Chess960 and Double Fischer Random** (`board.h`, `board.cpp`, `movegen.cpp`, `movepick.h`, `movepick.cpp`, `search.cpp`, `types.h`, `uci.h`, `uci.cpp`): the `UCI_Chess960` option, off by default. On, `position` reads its position under the rules of Chess960: the king and the rooks it castles with may stand on any files of the back rank, each side's its own, and the castling field may be in standard FEN, X-FEN or Shredder-FEN. Castling takes both pieces off before placing either, the squares the king crosses are tested for attacks with its rook off the board, and a castling move is written as the king taking its own rook -- in `bestmove`, `pv`, `currmove`, the moves of `position` and perft's divide. Off, standard chess is as before.
+
+### Commands and output
+
+- **MultiPV** (`search.h`, `search.cpp`, `uci.h`, `uci.cpp`): the `MultiPV` option, 1 to 256. With more than one line, each iteration searches the lines one after another, each without the moves of the lines before it and with an aspiration window of its own, and prints them as one block, the best first. One line, the default, searches and prints as before.
+- **Pondering** (`search.h`, `search.cpp`, `timeman.h`, `timeman.cpp`, `uci.h`, `uci.cpp`): `go ponder` searches on the opponent's time, with the limits of any `go` with a clock, and nothing stops it on time until `ponderhit` turns it into a normal search, which stops at once if its time is already spent. With the `Ponder` option on, off by default, `bestmove` names the move to ponder on.
+- **`go searchmoves`** (`uci.cpp`, `search.h`, `search.cpp`, `syzygy.h`, `syzygy.cpp`): the root restricted to the moves given. A token that is not a legal move is reported and skipped, and with none left every move is searched. At a root the tablebases hold, the tables rank those moves alone.
+- **`go mate N`** (`uci.cpp`, `search.cpp`, `timeman.h`, `timeman.cpp`): the search stops after an iteration whose score is a mate in N moves or fewer, for either side, and says so; it probes no tablebases, whose wins carry no distance to the mate. Without a clock it has no time limit. The keyword used to be ignored.
+- Neither `go searchmoves` nor `go mate` plays a single legal move at once: an analysis searches to its limits.
+- **`eval` and `trace`** (`uci.h`, `uci.cpp`): `eval` prints each king's danger sums, the complexity and the verdict of the king and pawn against king bitbase; `trace` dumps each king's danger counts and the complexity's, in columns wide enough for the new tables.
+
+### Build
+
+- **The Windows version resource** (`version.rc.in`, `CMakeLists.txt`): its `OriginalFilename` is the name of the file actually built.
+- **`windows-cross.cmake`** no longer sets a C compiler, which the project, written in C++ alone, never read.
+
+### Attempted and not shipped
+
+Each of these was implemented, fitted, and dropped.
+
+- **Pieces aiming at the king zone**: -1.22 over 16,008 games.
+- **Closedness**, an index of the fixed pawns with a weight per level for knights and rooks: the fit found almost nothing to gain, for 0.60% more instructions. Dropped without a match.
+- **Space**, the safe central squares on a side's own half: the fit set its middlegame weights to zero, for 1.88% more instructions. Dropped without a match.
+- **Four more complexity terms** -- the passed pawns of both sides, the kings' distances by file and by rank, kings in the enemy half --: the fit found almost nothing to gain, for 0.89% more instructions. Dropped without a match.
+
+### Known limitations
+
+- **Ratings are single-threaded.** Every figure above was measured with one thread. With several lines of MultiPV, the helper threads search a single line and do not vote.
+- **The time manager's complex position path** can still give one move a large share of the clock at long time controls, and its rules depend on the depth the search reaches.
 
 ---
 
@@ -10,7 +122,7 @@ All notable changes to Facon will be documented here.
 The search release. It fixes every bug a full audit of 1.7 found, makes
 the engine about 70% faster before touching the search, rebuilds the
 search, and adds parallel search and endgame tablebases. The evaluation
-is 1.7's, term by term and weight by weight. Approximately **+300 Elo
+is 1.7's, term by term and weight by weight. Approximately **+280 Elo
 over 1.7**; direct self-play vs 1.7: **+346.7 Elo** (n=10000, +/- 7.3)
 at 10+0.1.
 
@@ -258,31 +370,6 @@ Each of these was implemented in full, measured in self-play, and dropped.
 
 
 ---
-
-## [1.4] "Hoja" -- 2026-04-24
-
-**Ordo ~2330, +430 Elo over 1.3.** Gauntlet 3: 530.5/1040 (51.0%) against 26 opponents (avg ~2310). Self-play vs 1.3: +545 Elo (95.85%, 1120 games). NPS improvement: +53% (Linux), +92% (Windows) over 1.3.
-
-### Search
-
-- **Check extension** (`search.cpp`): `if (in_check) depth++` before depth==0 qsearch entry. Forces check evasions to be resolved at full depth. +30 Elo.
-- **Static Exchange Evaluation (SEE)** (`search.cpp`, `board.h`, `board.cpp`): full exchange simulation using `all_attackers_to(sq, occ)` with x-ray discovery. Captures with SEE < 0 pruned in qsearch. Shortcut: skip SEE call when victim >= attacker (always winning).
-- **Reverse futility pruning (RFP)** (`search.cpp`, `search.h`): at depth 1-3, if `eval - 100*depth >= beta`, prune the node entirely. Like NMP without the null search.
-- **Move-level futility pruning** (`search.cpp`, `search.h`): at depth 1-2, skip quiet moves if `eval + 150*depth <= alpha`. At least one move always searched.
-- **LMR table precalculated** (`search.h`, `search.cpp`, `main.cpp`): `LMR_table[MAX_PLY][MAX_MOVES]` initialized at startup replaces per-move `log(depth)*log(move)/LMR_DIVISOR` in the hot path.
-- **Move scores computed once** (`search.cpp`): parallel scores array computed O(n), selection sort uses precomputed scores. Eliminates O(n^2) `move_score()` calls. NPS: +9%.
-- **Make/unmake legality** (`search.cpp`): `is_legal()` (which copies ~700 bytes of Board per pseudo-legal move) replaced with make, king-in-check, unmake in negamax and quiescence hot paths. NPS: +130%.
-- **Quiet queen promotions in qsearch** (`movegen.cpp`, `movegen.h`): `generate_captures()` now includes queen-promotion pushes (pawn to 8th rank without capturing). A free queen was previously invisible to qsearch.
-- **Forced move instant-play** (`search.cpp`): when only one legal move exists at root, play immediately with zero search time. Emits minimal `info depth 0` line for GUI compatibility.
-
-### Evaluation
-
-- **Piece mobility** (`eval.cpp`, `eval.h`): pseudo-legal squares per piece (excluding own pieces and enemy pawn attacks). Knight 4cp, bishop 5cp, rook 2cp, queen 1cp per square.
-- **Open/semi-open files** (`eval.cpp`, `eval.h`): rook on open file (no pawns) +20cp, semi-open (no friendly pawns) +10cp.
-- **Rook on 7th rank** (`eval.cpp`, `eval.h`): +20cp for rook on the opponent's 2nd rank.
-- **Bishop pair** (`eval.cpp`, `eval.h`): +30cp when both bishops present.
-- **Knight outposts** (`eval.cpp`, `eval.h`): +20cp for knights on ranks 4-6 (relative) that cannot be attacked by enemy pawns.
-
 
 ## [1.4] "Hoja" -- 2026-04-24
 

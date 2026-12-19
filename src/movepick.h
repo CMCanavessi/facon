@@ -1,5 +1,5 @@
 // =============================================================================
-// Last modified: 2026-10-09 08:12
+// Last modified: 2026-12-07 11:50
 // movepick.h -- Move pickers: the search's moves, one at a time, best first
 //
 // Alpha-beta search is fastest when the best move comes first: at a node
@@ -86,6 +86,13 @@
 //     killers, the countermove and the quiet stage then hand out only the
 //     quiet moves that give check. gives_check() tells whether a move does,
 //     with the check information computed once per picker, on first use.
+//
+// Facon 1.9 -- Vaina
+//   - see() replaced by see_ge(), which tells whether a capture's exchange
+//     reaches a threshold -- the question the pickers ask -- and answers as
+//     soon as that is settled.
+//   - Comment of usable_quiet(): a castling move's destination may hold its
+//     castling rook (Chess960).
 // =============================================================================
 
 #pragma once
@@ -97,12 +104,12 @@
 // =============================================================================
 // STATIC EXCHANGE EVALUATION (SEE)
 // =============================================================================
-// The material balance of the capture sequence that move m starts on its
-// destination square, both sides recapturing with their least valuable
-// piece and each free to stop when continuing would cost it. Positive: the
-// side making m comes out ahead. Defined in movepick.cpp, where the
-// algorithm is documented.
-int see(const Board& board, Move m);
+// Whether the capture sequence that move m starts on its destination square
+// -- both sides recapturing with their least valuable piece, each free to
+// stop when continuing would cost it -- leaves the side making m at least
+// `threshold` ahead in material (0: it does not lose material). Defined in
+// movepick.cpp, where the algorithm is documented.
+bool see_ge(const Board& board, Move m, int threshold);
 
 // =============================================================================
 // MOVE PICKER (main search)
@@ -190,9 +197,10 @@ private:
 
     // True when m can be handed out as a killer or as the countermove: not
     // MOVE_NONE, not the TT move, a quiet move here (nothing on its
-    // destination, not en passant, not a promotion), in check an evasion
-    // (a king move, or a move to the evasion mask), and pseudo-legal in
-    // this position.
+    // destination, not en passant, not a promotion; or castling, whose
+    // destination may hold the castling rook in Chess960), in check an
+    // evasion (a king move, or a move to the evasion mask), and
+    // pseudo-legal in this position.
     bool usable_quiet(Move m) const;
 
     // True when the killer or countermove m goes out: usable_quiet(), and

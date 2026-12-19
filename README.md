@@ -1,5 +1,5 @@
 # Facón Chess Engine
-<!-- Last modified: 2026-11-03 13:20 -->
+<!-- Last modified: 2026-12-19 11:40 -->
 
 <p align="center">
   <img src="assets/logos/facon-banner.png" alt="Facon Chess Engine" width="640"/>
@@ -9,11 +9,11 @@ A UCI-compliant chess engine written in C++17.
 
 *by Carlos M. Canavessi*
 
-![Version](https://img.shields.io/badge/version-1.8%20Cabo-8B0000)
+![Version](https://img.shields.io/badge/version-1.9%20Vaina-8B0000)
 ![Language](https://img.shields.io/badge/language-C%2B%2B17-blue)
 ![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-lightgrey)
 ![Protocol](https://img.shields.io/badge/protocol-UCI-green)
-![Elo](https://img.shields.io/badge/Ordo%20Elo-~3230-yellow)
+![Elo](https://img.shields.io/badge/Ordo%20Elo-~3350-yellow)
 
 ---
 
@@ -25,31 +25,35 @@ Each version carries a codename that follows the knife-making process: from roug
 
 ---
 
-## Current Version: 1.8 "Cabo"
+## Current Version: 1.9 "Vaina"
 
-> *The handle. Fitted to the tang and riveted fast -- where a sharp blade finally becomes a knife.*
+> *The sheath. Cut to the blade and stitched by hand -- where a finished knife is ready to be carried.*
 
-The ninth release, and the search release. It fixes every bug a full audit of 1.7 found, makes the engine about 70% faster before touching the search, then rebuilds the search -- principal variation search, a transposition table on cache-line buckets that quiescence uses too, correction history, and reworked null-move pruning, late move reductions and futility pruning -- and adds parallel search (Lazy SMP) and Syzygy endgame tablebases. The evaluation is 1.7's, unchanged. Measured at approximately **+300 Elo** over version 1.7 (Ordo ~3230), the largest gain since 1.4; +346.7 Elo in direct self-play vs 1.7 (n=10000).
+The tenth release, and the evaluation release. It rewrites most of the hand-crafted evaluation -- mobility by number of squares, threats by attacker and victim, one king danger per king with a non-linear transform, pawn structure, passed pawns in play, minor pieces and rooks, the complexity of the position, and the king and pawn against king ending known exactly --, fits each new group of weights and then every weight together, and tunes the search's parameters by SPSA. It also fixes what a full audit of 1.8 found, corrects the time management for fixed times, repeating controls and the last seconds of the clock, and adds Chess960 -- Double Fischer Random included --, MultiPV, pondering, `searchmoves`, `go mate` and a `Move Overhead` option. Measured at approximately **+140 Elo** over version 1.8 (Ordo ~3350).
 
-### What's new in 1.8
+### What's new in 1.9
 
-- **Audit fixes** -- every bug a full audit of 1.7's code found is fixed. The ones a user can meet: `go` followed at once by `stop` no longer hangs, `position` checks its FEN and moves and leaves the board untouched when they are invalid, `go movetime`, `go nodes` and `go infinite` do what they say, and clock values of any size, or at zero and below, are handled. None of these triggered in rating conditions; the fixes that change play are among the corrections below.
-- **Speed** -- the evaluation computes every piece's attacks once, in a single pass; material and piece-square sums are kept up to date as moves are made; moves are generated in stages, only as the search reaches them. About 70% more nodes per second than 1.7 before any change to the search. +41 and +76 Elo in the two measured steps.
-- **Exact en passant and evasions** -- the en passant square is set only when a legal capture exists, so a position hashes one way and repetitions through a double pawn push are detected; quiescence searches every evasion when in check instead of standing pat. +10 and +12 Elo.
-- **Transposition table** -- four entries per 64-byte cache line, validated without locks, any size rather than a power of two, huge pages on Linux; quiescence now reads and writes it. +11 and +32 Elo.
-- **Principal variation search** -- the open window only for the principal variation and the moves that challenge it, with reverse futility, null-move pruning, razoring, ProbCut and late move pruning kept off it. +32 Elo; both forms tried in 1.7 had measured negative.
-- **Pruning and reductions reworked** -- null-move pruning only when the evaluation is at or above beta, with a reduction that grows with depth and margin; late move reductions from a logarithmic table, adjusted by node type, improvement and history, with deeper or shallower re-searches; futility pruning extended to depth 10. +15, +18 and +14 Elo. Later, late move reductions at nodes in check too, the aspiration window after a score of 0, and the better move of an interrupted iteration played: +20 Elo.
-- **Correction history** -- seven tables learn where the static evaluation misses what the search finds -- by pawn structure, minor pieces, major pieces, each side's other pieces, and the last two moves -- and correct it in the main search and in quiescence. About +85 Elo, the largest single gain of the release; on 1.7's search it had never separated from zero.
-- **History across searches** -- the butterfly history is halved at each new search instead of cleared, with a larger bonus for a cutoff. +26 Elo.
-- **Lazy SMP** -- `Threads` up to 1024. Helper threads search the same position on the shared transposition table and a shared correction history, and the move played is chosen by a vote of the threads. Four threads search almost four times as many nodes per second as one.
-- **Syzygy tablebases** -- read through Pyrrhic (MIT license), set with `SyzygyPath`, `SyzygyProbeDepth` and `SyzygyProbeLimit`: win/draw/loss probes in the search, and the root's moves ranked by the distance to the next capture or pawn move, so that wins close to the 50-move limit are converted. +16 Elo for the probes; the root ranking converted 80 of 80 such wins, where the probes alone converted none.
+- **Audit fixes** -- every bug a full audit of 1.8's code found is fixed. The ones a user can meet: a mate reported that no line had ("mate 169" in a position with a mate in 11), and mates against that no search had proved, kept in the transposition table; node counts that included the nodes handed to quiescence twice, a fifth to a quarter of the total, so that `go nodes` stopped that much early; option names now matched in any case; `go depth 0`, `go movetime 0` and `go nodes 0` reported, where they were dropped in silence; a `SyzygyPath` ending in a separator no longer makes the probing library read memory that is not its own; a single legal move is searched to depth 1, so that its info line gives a real score, where it gave a placeholder 0 that match runners adjudicating by score read as real.
+- **Time management** -- `go movetime` uses the time asked less the move overhead, where `go movetime 1000` searched 801 ms and `go movetime 100` almost nothing; with `movestogo`, the time left is spread over the moves to the control, where up to 60% of the clock could be left unused at it; without increment, the last second and a half of the clock is no longer played at 2 ms a move. A new `Move Overhead` option sets the margin kept for the communication with the GUI, 100 ms by default.
+- **Speed** -- with the same tree: an exchange's verdict answered as soon as it is settled, whether the side to move is in check passed down by the caller, the evaluation's weight pairs packed in one integer and a smaller reduction table, for 16% fewer instructions, 10% more nodes per second and **about +17 Elo**; then each king's shelter and storm kept in a cache of their own, and tropism read from a table, for 15% fewer instructions. With all the new terms in it, the evaluation costs 14% fewer instructions than 1.8's.
+- **Mobility and threats** -- mobility by the number of squares a piece reaches, over a new mobility area, a pinned piece counted by its legal moves; threats by attacker and victim, the victim held or loose, with restricted squares, squares from which the enemy queen can be hit and overloaded defenders. **About +39 Elo** together.
+- **King danger** -- one danger sum per king -- attackers and attacks on its zone, weak squares, safe and unsafe checks, pins and discovered checks, the flank, the defenders, the open files -- turned into a penalty that grows with its square in the middlegame; shelter and storm count only the pawns on the king's rank or ahead of it. **About +13 Elo**.
+- **Pawn structure** -- pawns side by side and defended pawns by rank, isolated and backward pawns exposed on their file, weak levers and pawn islands. **About +21 Elo**.
+- **Passed pawns in play** -- each king's distance to the square in front of the passer, that square and the path to promotion, the rook or queen behind it, and candidate passers, all by rank. **About +29 Elo**.
+- **Minor pieces and rooks** -- knights one jump from an outpost, minor pieces behind a pawn of their side or blocking an enemy one, a bishop's pawns on its colour, the long diagonal, rooks defending each other, a rook trapped by its own king, and the seventh rank only with enemy pawns on it or the enemy king on its back rank. **About +6 Elo**.
+- **Complexity** -- how much play the position has left shrinks or widens the endgame score, never past zero. **About +9 Elo**.
+- **King and pawn against king** -- known exactly, from a bitbase worked out at startup in 24 KB, which agrees with the Syzygy tables on every one of the 662,704 legal positions.
+- **Every weight fitted together** -- after each new group had been fitted alone, every weight of the evaluation fitted at once. **About +32 Elo**.
+- **The search's parameters tuned by SPSA** -- the 50 parameters of the pruning, the reductions, the singular extension, the aspiration window, the history and the correction history, tuned together. **About +55 Elo**, the largest single gain of the release.
+- **Chess960 and Double Fischer Random** -- the `UCI_Chess960` option: castling with the king and the rooks on any files of the back rank, each side's its own, positions in standard FEN, X-FEN or Shredder-FEN, and castling written as the king taking its own rook.
+- **MultiPV** -- up to 256 lines, the best first.
+- **Pondering** -- the `Ponder` option, `go ponder` and `ponderhit`; `bestmove` names the move to ponder on.
+- **`go searchmoves` and `go mate`** -- the search restricted to the moves given, and a search for a mate in a given number of moves.
 
-### Features attempted and rejected in 1.8
+### Features attempted and rejected in 1.9
 
-- **SEE pruning** in the main search -- neutral over 8,160 games, and 8% slower.
-- **A correction to the singular-extension verification** -- -3.3 Elo over 9,308 games; left out.
-- **Check extension near the horizon only** -- neutral (0.0 over 2,000 games); the extension stays at every depth.
-- **Screened and dropped** -- capture history, history pruning, two-ply continuation history, multicut, mate distance pruning, quiet checks in quiescence, double and negative extensions.
+- **Pieces aiming at the king zone** -- -1.22 over 16,008 games.
+- **Closedness, space, and four more complexity terms** -- fitted, and dropped: the fits found almost nothing to gain, for 0.6% to 1.9% more instructions.
 
 ---
 
@@ -57,7 +61,8 @@ The ninth release, and the search release. It fixes every bug a full audit of 1.
 
 | Version | Codename   | Ordo Elo | Gain |
 |---------|------------|----------|------|
-| 1.8     | Cabo       | ~3230    | +300 vs 1.7 |
+| 1.9     | Vaina      | ~3350    | +140 vs 1.8 |
+| 1.8     | Cabo       | ~3210    | +280 vs 1.7 |
 | 1.7     | Filo       | ~2930    | +130 vs 1.6 |
 | 1.6     | Temple     | ~2800 | +250 vs 1.5 |
 | 1.5     | Espiga     | ~2550    | +220 vs 1.4 |
@@ -67,7 +72,7 @@ The ninth release, and the search release. It fixes every bug a full audit of 1.
 | 1.1     | Herrumbre  | ~1360    | +140 vs 1.0 |
 | 1.0     | Oxido      | ~1220    | baseline |
 
-Gauntlet methodology: 26 opponents, 40 games each (1040 total), 2min+1sec, each opening played with both colors, from a balanced two-move opening book. Ordo rating computed across all versions in a combined rating list. 1.8 played with one thread and 6-man Syzygy tablebases. It was measured on Gauntlet 5 -- the field 1.7 scored 45% against (26 opponents averaging ~2970) -- where it scored 80% (Ordo ~3225), and on Gauntlet 6, a stronger field (26 opponents averaging ~3215), still running at release and close to the same rating. Direct self-play vs 1.7 measured +346.7 Elo (n=10000, +/- 7.3). On the CCRL lists, 1.7 is rated ~2955 in Blitz (960 games) and ~2950 at 40/15 (440 games), and 1.6 ~2800 in Blitz (1055 games).
+Gauntlet methodology: 26 opponents, 40 games each (1040 total), 2min+1sec, each opening played with both colors, from a balanced two-move opening book. Ordo rating computed across all versions in a combined rating list. 1.8 and 1.9 played with one thread and 6-man Syzygy tablebases. 1.9 played two gauntlets, 2080 games: it scored 71.4% against a field averaging ~3215 (range ~3085-3330), and 41.3% against one averaging ~3405 (range ~3305-3505). Over the two gauntlets, 1.9 scores 50% against opponents rated ~3350, and that is its rating here: its performance is higher against weaker fields and lower against stronger ones. On the first field 1.9 scored more than 1.8 against every one of the 26 opponents; 1.8 scored 49.1% there, Ordo ~3210, where the ~3230 published with it rested mostly on a weaker field. Direct self-play vs 1.8 measured +210.49 Elo (n=10000, +/- 5.80). On the CCRL lists, 1.8 is rated ~3210 in Blitz (1018 games) and ~3205 at 40/15 (500 games), and 1.7 ~2955 in Blitz (1024 games) and ~2950 at 40/15 (459 games).
 
 ---
 
@@ -101,7 +106,7 @@ cmake .. \
 make -j$(nproc)
 ```
 
-The Windows binary (`facon-1.8.exe`) is statically linked and has no external dependencies. The Linux binary (`facon-1.8`) links dynamically to the system's C and C++ runtime libraries.
+The Windows binary (`facon-1.9.exe`) is statically linked and has no external dependencies. The Linux binary (`facon-1.9`) links dynamically to the system's C and C++ runtime libraries.
 
 ---
 
@@ -111,24 +116,28 @@ Facón communicates via the UCI protocol. Any UCI-compatible GUI works: [Arena](
 
 ### Quick start
 ```
-$ ./facon-1.8
+$ ./facon-1.9
 uci
-id name Facon 1.8 - Cabo
+id name Facon 1.9 - Vaina
 id author Carlos M. Canavessi
 
 option name Hash type spin default 16 min 1 max 67108864
 option name Threads type spin default 1 min 1 max 1024
+option name MultiPV type spin default 1 min 1 max 256
+option name Ponder type check default false
+option name Move Overhead type spin default 100 min 0 max 5000
 option name SyzygyPath type string default <empty>
 option name SyzygyProbeDepth type spin default 1 min 1 max 100
 option name SyzygyProbeLimit type spin default 7 min 0 max 7
+option name UCI_Chess960 type check default false
 uciok
 isready
 readyok
 position startpos
 go movetime 2000
-info depth 1 seldepth 1 score cp 32 nodes 51 nps 0 time 0 hashfull 0 pv g1f3
+info depth 1 seldepth 1 score cp 60 nodes 25 nps 0 time 0 hashfull 0 pv e2e3
 ...
-bestmove d2d4
+bestmove e2e4
 ```
 
 ### Supported UCI options
@@ -137,9 +146,15 @@ bestmove d2d4
 |--------|------|---------|-------------|
 | `Hash` | spin | 16 | Transposition table size in MB (1-67108864) |
 | `Threads` | spin | 1 | Search threads (1-1024) |
+| `MultiPV` | spin | 1 | Lines the search reports, the best first (1-256) |
+| `Ponder` | check | false | Whether `bestmove` names a move to ponder on; `go ponder` searches on the opponent's time whatever its value |
+| `Move Overhead` | spin | 100 | Milliseconds kept back from every move for the communication with the GUI (0-5000) |
 | `SyzygyPath` | string | `<empty>` | Folders holding the Syzygy tablebase files, separated by `:` on Linux and `;` on Windows; empty or `<empty>` turns the tables off |
 | `SyzygyProbeDepth` | spin | 1 | Remaining depth from which positions with as many pieces as the largest tables are probed (1-100); smaller endings are probed at any depth |
 | `SyzygyProbeLimit` | spin | 7 | Most pieces, kings included, of a position the search probes (0-7); 0 turns the probes off with the tables still loaded |
+| `UCI_Chess960` | check | false | Chess960 rules, Double Fischer Random included: positions in standard FEN, X-FEN or Shredder-FEN, and castling written as the king taking its own rook |
+
+`go` takes `wtime`, `btime`, `winc`, `binc`, `movestogo`, `movetime`, `depth`, `nodes`, `mate`, `infinite`, `ponder` and `searchmoves`.
 
 ### Non-UCI commands
 
@@ -147,7 +162,7 @@ bestmove d2d4
 |---------|-------------|
 | `eval`  | Print a per-component breakdown of the static evaluation for the current position. |
 | `trace` | Print the linear coefficient decomposition of the evaluation (the per-weight multipliers used by Texel tuning) and an engine-vs-trace fidelity check. |
-| `bench` | Run the benchmark on 10 hand-crafted positions; reports per-position nodes and total NPS. Optional, in any order: `verbose` for full search output, a depth (default 25; also `depth N`), and a thread count as a second number (`bench 25 4`; also `threads N`). Also available as a command-line invocation (`./facon-1.8 bench`) which runs the benchmark and exits without entering the UCI loop. |
+| `bench` | Run the benchmark on 10 hand-crafted positions; reports per-position nodes and total NPS. Optional, in any order: `verbose` for full search output, a depth (default 25; also `depth N`), and a thread count as a second number (`bench 25 4`; also `threads N`). Also available as a command-line invocation (`./facon-1.9 bench`) which runs the benchmark and exits without entering the UCI loop. |
 | `perft N` | Count leaf nodes to depth N from the current position. `perft divide N` for per-first-move breakdown. |
 | `d` | Print the current board state. |
 
@@ -160,13 +175,15 @@ facon/
 ├── src/
 │   ├── types.h         — Core types: Square, Piece, Move, Bitboard, mate and tablebase scores, move_to_uci()
 │   ├── bitboard.h/.cpp — Magic bitboards, attack tables
-│   ├── board.h/.cpp    — Board state, make/unmake, FEN validation, Zobrist hashing (position, pawn and piece-class keys), repetitions, all_attackers_to()
+│   ├── board.h/.cpp    — Board state, make/unmake, FEN, X-FEN and Shredder-FEN, Chess960 castling, Zobrist hashing (position, pawn and piece-class keys), repetitions, all_attackers_to()
 │   ├── movegen.h/.cpp  — Pseudo-legal move generation by stage, gives_check()
 │   ├── movepick.h/.cpp — Move pickers (staged ordering), SEE
-│   ├── eval.h/.cpp     — Tapered, Texel-tuned evaluation in one walk for evaluate, eval and trace: material+PST (incremental), king safety (two layers), shelter/storm, mopup, pawn structure, tropism, positional2 (tempo, bishop outpost, passed-pawn refinement), threat evaluation, endgame scaling, pawn-structure cache
+│   ├── eval.h/.cpp     — Tapered, Texel-tuned evaluation in one walk for evaluate, eval and trace: material+PST (incremental), mobility by count, threats by attacker and victim, king danger, shelter/storm, pawn structure, passed pawns, minor pieces and rooks, tropism, complexity, mopup, endgame scaling, pawn and king-pawn caches
+│   ├── kpk.h/.cpp      — King and pawn against king bitbase, worked out at startup
 │   ├── tt.h/.cpp       — Transposition table (64-byte buckets of four entries, lockless validation, any size, generation/aging, cached static evaluation)
 │   ├── timeman.h/.cpp  — Time management
-│   ├── search.h/.cpp   — Lazy SMP thread pool and vote; PVS, NMP, LMR, SEE, futility, razoring, LMP, IIR, ProbCut, singular extensions, history (butterfly + continuation), correction history, countermove, ID, quiescence with the TT
+│   ├── search.h/.cpp   — Lazy SMP thread pool and vote; PVS, NMP, LMR, futility, razoring, LMP, IIR, ProbCut, singular extensions, mate distance pruning, history (butterfly + continuation), correction history, countermove, ID, quiescence with the TT; MultiPV, pondering, searchmoves, mate search
+│   ├── tune.h          — The search's parameters as UCI options, for SPSA tuning (tune build only)
 │   ├── syzygy.h/.cpp   — Syzygy tablebases: loading, WDL probes, the root ranked by DTZ
 │   ├── pyrrhic/        — Pyrrhic, the Syzygy probing library (third party, MIT license)
 │   ├── uci.h/.cpp      — UCI protocol handler, bench, eval, trace, perft commands
@@ -188,7 +205,8 @@ facon/
 │   ├── v1.5.md         — Technical documentation for v1.5
 │   ├── v1.6.md         — Technical documentation for v1.6
 │   ├── v1.7.md         — Technical documentation for v1.7
-│   └── v1.8.md         — Technical documentation for v1.8
+│   ├── v1.8.md         — Technical documentation for v1.8
+│   └── v1.9.md         — Technical documentation for v1.9
 ├── CMakeLists.txt
 ├── CHANGELOG.md
 └── README.md
@@ -206,6 +224,6 @@ facon/
 
 - [Chess Programming Wiki](https://www.chessprogramming.org/) — reference for all chess engine techniques
 - [CCRL](https://www.computerchess.org.uk/ccrl/) — computer chess rating list
-- [Gediminas Masaitis' texel-tuner](https://github.com/GediminasMasaitis/texel-tuner) — the Texel tuning framework used to optimize Facon's evaluation weights in 1.6 and 1.7
+- [Gediminas Masaitis' texel-tuner](https://github.com/GediminasMasaitis/texel-tuner) — the Texel tuning framework used to optimize Facon's evaluation weights in 1.6, 1.7 and 1.9
 - [Pyrrhic](https://github.com/AndyGrant/Pyrrhic) by Andrew Grant — the Syzygy tablebase probing library in `src/pyrrhic/` (MIT license), built on Fathom by Basil and Jon Dart and on Ronald de Man's original probing code
 - [Syzygy tablebases](https://github.com/syzygy1/tb) by Ronald de Man — the endgame tablebases Facón reads

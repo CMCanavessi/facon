@@ -1,15 +1,23 @@
 // =============================================================================
-// Last modified: 2026-10-09 08:12
+// Last modified: 2026-11-12 13:50
 // bitboard.h -- Bitboard definitions, utilities, and attack table declarations
 //
 // A bitboard is a 64-bit integer (uint64_t) where each bit corresponds to one
 // square on the chess board. Bit 0 = a1, bit 63 = h8.
 //
 // This file provides:
-//   - Bit manipulation utilities (set, clear, pop, count)
+//   - Bit manipulation utilities (a square's mask, count, lowest bit)
 //   - Pre-computed attack tables for all piece types
 //   - Magic bitboard structures for sliding pieces (bishop, rook)
 //   - The init_bitboards() function that must be called at startup
+//
+// Facon 1.0 -- Oxido
+//   - Initial implementation: the file and rank masks; the bit utilities
+//     (square_bb, test_bit, set_bit, clear_bit, toggle_bit, popcount,
+//     pop_lsb, lsb, msb); the eight directional shifts; the Magic structure
+//     and the declarations of the attack tables -- the pawn, knight and king
+//     tables, the bishop and rook magic tables, between_bb and line_bb --
+//     with their inline getters; init_bitboards() and print_bitboard().
 //
 // Facon 1.8 -- Cabo
 //   - Comment corrections. between_bb and line_bb were described as used
@@ -18,12 +26,21 @@
 //     the discovered-check test of gives_check() (movegen.h). Non-ASCII
 //     punctuation in comments replaced with ASCII, and the timestamp line
 //     added.
+//
+// Facon 1.9 -- Vaina
+//   - Removed, for lack of any use: test_bit(), set_bit(), clear_bit(),
+//     toggle_bit(), msb() and print_bitboard(), and with the last <string>,
+//     which only its declaration needed. The list of what this file
+//     provides, above, follows.
+//   - Comment corrections: the magic numbers are hardcoded constants since
+//     1.6, and the comments of Magic::magic and init_bitboards() still
+//     described the search that found them at startup.
+//   - Header: the 1.0 section, which this file lacked, added.
 // =============================================================================
 
 #pragma once
 
 #include "types.h"
-#include <string>
 
 // =============================================================================
 // COMPILE-TIME BITBOARD CONSTANTS
@@ -62,26 +79,6 @@ inline Bitboard square_bb(Square s) {
     return Bitboard(1ULL << s);
 }
 
-// Test whether a square is set in a bitboard
-inline bool test_bit(Bitboard bb, Square s) {
-    return (bb >> s) & 1;
-}
-
-// Set a bit (turn square ON in the bitboard)
-inline void set_bit(Bitboard& bb, Square s) {
-    bb |= square_bb(s);
-}
-
-// Clear a bit (turn square OFF in the bitboard)
-inline void clear_bit(Bitboard& bb, Square s) {
-    bb &= ~square_bb(s);
-}
-
-// Toggle a bit (flip the square's state)
-inline void toggle_bit(Bitboard& bb, Square s) {
-    bb ^= square_bb(s);
-}
-
 // Count the number of set bits (number of pieces in the bitboard).
 // __builtin_popcountll is a GCC/Clang intrinsic that uses the CPU's POPCNT
 // instruction -- much faster than a manual loop.
@@ -101,11 +98,6 @@ inline Square pop_lsb(Bitboard& bb) {
 // Get the least significant bit square WITHOUT removing it
 inline Square lsb(Bitboard bb) {
     return Square(__builtin_ctzll(bb));
-}
-
-// Get the most significant bit square (highest-numbered set square)
-inline Square msb(Bitboard bb) {
-    return Square(63 ^ __builtin_clzll(bb));
 }
 
 // =============================================================================
@@ -131,7 +123,7 @@ inline Bitboard shift_south_west(Bitboard bb) { return (bb & ~FILE_A_BB) >> 9; }
 
 struct Magic {
     Bitboard  mask;     // Relevant occupancy squares for this piece/square
-    Bitboard  magic;    // The magic multiplier (found by randomized search)
+    Bitboard  magic;    // The magic multiplier (a constant, see bitboard.cpp)
     Bitboard* attacks;  // Pointer into the flat attack table for this square
     int       shift;    // Right-shift amount = 64 - popcount(mask)
 
@@ -220,8 +212,6 @@ inline Bitboard queen_attack(Square s, Bitboard occupancy) {
 // =============================================================================
 
 // Must be called once at engine startup before anything else.
-// Fills all attack tables and computes magic numbers.
+// Fills all attack tables; the sliders' are filled from their magic numbers,
+// which are hardcoded constants (bitboard.cpp), so nothing is searched.
 void init_bitboards();
-
-// Debug: print a bitboard visually to stdout (useful during development)
-void print_bitboard(Bitboard bb, const std::string& label = "");

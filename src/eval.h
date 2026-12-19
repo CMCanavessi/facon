@@ -1,5 +1,5 @@
 // =============================================================================
-// Last modified: 2026-10-07 14:05
+// Last modified: 2026-11-26 11:05
 // eval.h -- Position evaluation
 //
 // Returns a score in centipawns (100 = one pawn advantage) from the
@@ -210,20 +210,122 @@
 //     piece. The sums are right only for the eval_weights[] values they
 //     were added up with; the note at the declaration of eval_weights[]
 //     below says why that always holds.
+//
+// Facon 1.9 -- Vaina
+//   - Comment correction: the material values are those of the Simplified
+//     Evaluation Function, not of Kaufman's scale, which the comment named.
+//   - A pawn cache entry keeps the two poles packed in one 64-bit integer,
+//     as the evaluation now adds them, and each side's passed pawns: 32
+//     bytes instead of 16, so a context takes 512 KB instead of 256 KB.
+//   - Mobility by number of squares: the MOBILITY group, one weight pair per
+//     piece kind, became four tables, MOBILITY_KNIGHT .. MOBILITY_QUEEN, with
+//     one pair for each number of squares a piece reaches, up to
+//     MOBILITY_MAX_*. They take 132 slots instead of 8, so every group after
+//     them starts 124 slots later and NUM_WEIGHTS went from 946 to 1070. The
+//     comments on the later groups no longer say that adding them moved no
+//     offset.
+//   - Threats by attacker and victim, held or loose: the THREAT group, six
+//     families in 12 slots, became six groups. THREAT_BY_PAWN,
+//     THREAT_BY_MINOR, THREAT_BY_ROOK and THREAT_BY_QUEEN score each enemy
+//     piece we attack by the cheapest kind of piece attacking it, its own
+//     kind and whether its side holds its square, in cells whose offsets the
+//     four share. THREAT_BY_KING scores what only our king attacks, and
+//     THREAT_EXTRA restricted squares, the squares from which a knight or a
+//     slider would hit the enemy queen, overloaded defenders and the
+//     threatening pawn pushes. 72 slots instead of 12: NUM_WEIGHTS went from
+//     1070 to 1130.
+//   - EvalContext holds a second cache, of the kings' pawn terms: a king's
+//     shelter and storm depend only on where the pawns stand and where that
+//     king stands, so evaluate() takes their sum from it, as it takes the
+//     pawn structure from the first. 2^14 entries of 16 bytes: a context
+//     takes 768 KB instead of 512 KB. The scores are the same.
+//   - Weight groups by method: each row of WEIGHT_GROUPS says how its
+//     weights enter the score. NORMAL, as every group did until now: each
+//     term adds its weights to the poles as they are. SAFETY: each term adds
+//     them to a sum of its own, one for each king, which a transform turns
+//     into a penalty for that king's side. The trace keeps those counts for
+//     each king apart (EvalTrace::king_danger), as the transform needs them,
+//     and score_from_trace() applies it.
+//   - King danger: KING_DANGER, the SAFETY group, replaces KING_SAFETY and
+//     KING_SAFETY_V2. A king's sum gathers the enemy pieces that reach its
+//     zone and their attacks on it, the weak squares around it, the safe and
+//     the unsafe checks, a missing enemy queen, pins and discovered checks,
+//     the attacks on its flank, the defenders in its zone and the open files
+//     at it; the sum is taken from two attackers of the zone, or one and an
+//     enemy queen, and the penalty is its square over 1024 in the middlegame
+//     and the sum over 16 in the endgame. 22 pairs; the open files moved here
+//     from KING_SAFETY_V2, and with them out of the king-pawn cache.
+//   - Shelter and storm: pawns behind a king no longer count for it, as
+//     shelter or as storm: the distance to a pawn was the difference of
+//     ranks either way, so the pawns a king had left behind sheltered it.
+//     And a storm pawn that one of our pawns blocks has its own weights: 48
+//     slots instead of 32.
+//   - KING_DANGER takes the place of KING_SAFETY, after PST_KING, and
+//     KING_SAFETY_V2 is gone: every group after PST_KING starts elsewhere,
+//     and NUM_WEIGHTS went from 1130 to 1158.
+//   - Pawn structure: CONNECTED, one pair for every defended pawn, became
+//     PAWN_DEFENDED, a pair for each relative rank of the defended pawn, and
+//     PAWN_PHALANX scores, by rank too, the pawns that have a pawn of their
+//     side beside them. In PAWN_STRUCT, the slots of CONNECTED and three of
+//     the four reserved pairs now hold an isolated and a backward pawn
+//     exposed on their file, a weak lever and an island (W_PAWN_*); one pair
+//     stays reserved.
+//   - PAWN_PHALANX and PAWN_DEFENDED follow PASSED_BONUS: every group after
+//     it starts 32 slots later, and NUM_WEIGHTS went from 1158 to 1190.
+//   - The passed pawns in play: PASSER_KING, PASSER_PATH and PASSER_ROOK
+//     (W_PASSER_*), tables by the passer's relative rank, take the place of
+//     POSITIONAL2's passed-pawn refinement, which leaves POSITIONAL2 with the
+//     tempo and the bishop outpost (6 slots); PAWN_CANDIDATE scores the
+//     candidate passers, by rank.
+//   - The four groups follow PAWN_DEFENDED: the groups after them start 128
+//     slots later up to POSITIONAL2 and 116 from the threats on, and
+//     NUM_WEIGHTS went from 1190 to 1306.
+//   - The minor pieces: MINOR_PIECES (W_MINOR_*) scores a knight one jump
+//     from an outpost that a pawn of its side defends; a knight or bishop
+//     with a pawn of its side on the square in front of it, or an enemy
+//     pawn, which it blocks; a bishop's own pawns on its colour, and the
+//     fixed ones among them; and a bishop on a long diagonal that sees the
+//     centre.
+//   - The rooks: ROOK_BONUSES' seventh-rank pair scores only a rook with
+//     enemy pawns on its rank or the enemy king on its back rank, and three
+//     pairs join it: a rook defending a rook of its side, along its file and
+//     along its rank, and a rook trapped by its own king (W_ROOK_*).
+//   - ROOK_BONUSES takes 12 slots instead of 6, and MINOR_PIECES follows
+//     KNIGHT_OUTPOST: BISHOP_PAIR and KNIGHT_OUTPOST start 6 slots later,
+//     every group after them 22, and NUM_WEIGHTS went from 1306 to 1328.
+//   - The complexity: COMPLEXITY, the one group of a third method,
+//     COMPLEXITY, scores how much play a position has left -- the pawns on
+//     the board, pawns on both flanks, no pieces but pawns, and a constant
+//     -- in one sum of endgame weights for the position, which a transform
+//     turns into an adjustment of the endgame pole: the sum is added to the
+//     magnitude of the endgame value, or taken from it, but never more than
+//     all of it, so the value never changes sign (W_CX_*). The trace keeps
+//     the group's counts (EvalTrace::complexity) and the material apart
+//     (EvalTrace::material), as the transform needs them, and
+//     endgame_value_from_trace() gives the value the transform adjusts; the
+//     breakdown keeps the value, the sum and the adjustment. COMPLEXITY
+//     follows THREAT_EXTRA, so no group moves, and NUM_WEIGHTS went from
+//     1328 to 1336.
+//   - King and pawn against king, known exactly: with only the kings and
+//     one pawn on the board, the bitbase (kpk.h) says whether the side with
+//     the pawn wins. A won position gets KPK_WIN_BONUS for that side and no
+//     endgame scale, a drawn one the scale SCALE_KPK_DRAWN; the trace has
+//     the bonus in additional_score, and the breakdown keeps it with the
+//     verdict (EvalBreakdown::kpk, KpkStatus).
 // =============================================================================
 
 #pragma once
 
 #include "types.h"
 #include "board.h"
-#include <cstdint>   // uint64_t, int32_t in PawnCacheEntry
+#include <cstdint>   // uint64_t, int64_t in the cache entries
 
 // =============================================================================
 // MATERIAL VALUES (in centipawns)
 // =============================================================================
-// One pawn = 100 cp. The other values follow the well-known Kaufman scale
-// (Larry Kaufman's empirical study of grandmaster games), which is also the
-// starting point most modern engines use before tuning:
+// One pawn = 100 cp. The other values are those of the Simplified Evaluation
+// Function (Tomasz Michniewski), a starting point many engines use before
+// tuning:
 //
 //   Pawn   = 100 cp  (reference unit, by definition)
 //   Knight = 320 cp  (slightly less than a bishop in most positions)
@@ -268,20 +370,25 @@ constexpr Score PIECE_VALUE[7] = {
 // in place at each iteration. Mapping every named constant to a slot of one
 // shared array is what makes that loop possible. The cost of this design is
 // that reading a weight is slightly more verbose at the call site
-// ("eval_weights[MOBILITY_START + W_MOBILITY_KNIGHT_MG]" instead of
-// "MOBILITY_KNIGHT_MG"); the gain is that the engine and the fitting process
+// ("eval_weights[ROOK_BONUSES_START + W_ROOK_OPEN_FILE_MG]" instead of
+// "ROOK_OPEN_FILE_MG"); the gain is that the engine and the fitting process
 // agree on exactly one source of truth for every value.
 //
 // Why offsets rather than one name per individual weight. The scalar groups
-// do name every slot (W_PAWN_ISOLATED_MG, W_KS_COUNT_1_EG, ...), but the six
+// do name every slot (W_PAWN_ISOLATED_MG, W_KD_WEAK_RING_EG, ...), but the six
 // piece-square tables hold 768 slots between them, which are indexed by
-// square instead. The fitting process's data structures are naturally
-// grouped too, so matching the engine's layout to that grouping keeps the
-// mapping between engine and fitting process trivial.
+// square instead, and the four mobility tables 132, indexed by the number of
+// squares a piece reaches. The fitting process's data structures are
+// naturally grouped too, so matching the engine's layout to that grouping
+// keeps the mapping between engine and fitting process trivial.
 //
 // Every group stores (MG, EG) pairs: the middlegame weight at an even slot,
 // the endgame weight right after it. All group bases are even, so even
 // absolute indices are MG and odd ones EG; score_from_trace() relies on it.
+// Every group but two adds its pairs to the score as they are; KING_DANGER
+// adds them to a sum for each king, and COMPLEXITY its endgame weights to one
+// sum for the position, each of which reaches the score through a transform
+// (see WeightMethod, by the WEIGHT_GROUPS table).
 //
 // What is NOT in eval_weights:
 //   - PIECE_VALUE[] (material values): stable enough not to need tuning at
@@ -290,7 +397,10 @@ constexpr Score PIECE_VALUE[7] = {
 //   - MOPUP_*: mopup is out of the tuning scope by design (it is a tactical
 //     guidance term for already-decided endings, not a positional weight).
 //   - SCALE_*: the endgame scale factors encode which material signatures
-//     can be converted -- structural knowledge, not weights.
+//     can be converted, and which positions of king and pawn against king
+//     the bitbase says are drawn -- structural knowledge, not weights.
+//   - KPK_WIN_BONUS: the bonus of a king and pawn against king that the
+//     bitbase says is won -- exact knowledge as well.
 //   - PHASE_VALUE[] and TOTAL_PHASE (eval.cpp): tapering machinery, not
 //     weights.
 //
@@ -305,140 +415,300 @@ constexpr Score PIECE_VALUE[7] = {
 // offset constants below. Mixing two different enum types in one arithmetic
 // expression is deprecated in C++20 (-Wdeprecated-enum-enum-conversion);
 // plain integer constants avoid that entirely while producing identical code.
-constexpr int PAWN_STRUCT_START    =   0;
-constexpr int PASSED_BONUS_START   =  16;
-constexpr int MOBILITY_START       =  32;
-constexpr int ROOK_BONUSES_START   =  40;
-constexpr int BISHOP_PAIR_START    =  46;
-constexpr int KNIGHT_OUTPOST_START =  48;
-constexpr int PST_PAWN_START       =  52;
-constexpr int PST_KNIGHT_START     = 180;
-constexpr int PST_BISHOP_START     = 308;
-constexpr int PST_ROOK_START       = 436;
-constexpr int PST_QUEEN_START      = 564;
-constexpr int PST_KING_START       = 692;
-// King-safety group, appended after the PSTs so every pre-existing offset is
-// unchanged (the 820 weights below KING_SAFETY_START keep their positions;
-// only 16 new slots are added at the end). See the W_KS_* offsets below and
-// the king-safety section of the evaluation walk in eval.cpp for what each
-// slot means.
-constexpr int KING_SAFETY_START    = 820;
-// Piece-tropism group, appended after king safety (again, no pre-existing
-// offset moves). 4 piece types * 4 distance buckets * 2 phases = 32 slots.
-// See the W_TROP_* offsets below and the piece sweep of the evaluation walk.
-constexpr int TROPISM_START        = 836;
-// Pawn shelter/storm group, appended after tropism (no pre-existing offset
-// moves). 2 file categories (king file, adjacent file) * 4 distance buckets
-// * 2 phenomena (own-pawn shelter, enemy-pawn storm) * 2 phases = 32 slots.
-// See the W_SS_* offsets below and the king section of the evaluation walk.
-constexpr int SHELTER_STORM_START  = 868;
-// King-safety v2 group, appended after shelter/storm. Two new families folded
-// into king safety: open/semi-open files toward the king (4 weights) and safe
-// checks by piece type (4 weights). 8 logical terms * 2 phases = 16 slots.
-// See the W_KSV2_* offsets below and the king section of the evaluation walk.
-constexpr int KING_SAFETY_V2_START = 900;
-// Positional batch (1.6), appended at the end to avoid renumbering earlier
-// offsets. Features are added one at a time (or in small thematic groups),
-// each validated by self-play before inclusion; only gainers stay. Currently:
-// tempo (1 pair) + bishop outpost (2 pairs) + passed-pawn refinement
-// (king proximity own/enemy, blockade minor/major, free path, protected; 6 pairs).
-constexpr int POSITIONAL2_START    = 916;
-// Threat group (1.7), appended at the end so no pre-existing offset moves.
-// Six threat families, each tapered: pawn attacks on a minor and on a major,
-// minor attacks on a major, rook attacks on the queen, enemy pieces attacked
-// and undefended, and safe pawn pushes that would create a threat.
-// 6 terms * 2 phases = 12 slots. See the W_THREAT_* offsets below and the
-// threat section of the evaluation walk in eval.cpp.
-constexpr int THREAT_START         = 934;
-constexpr int NUM_WEIGHTS          = 946;
+constexpr int PAWN_STRUCT_START     =    0;
+constexpr int PASSED_BONUS_START    =   16;
+// The two tables of pawns that stand together (1.9), indexed like
+// PASSED_BONUS by the pawn's relative rank: a pawn with a pawn of its side
+// beside it, and a pawn that a pawn of its side defends. See the note on how
+// the rank tables are read, further down, and the pawn structure of the
+// evaluation walk.
+constexpr int PAWN_PHALANX_START    =   32;
+constexpr int PAWN_DEFENDED_START   =   48;
+// The candidate passers (1.9), a pawn table read like the two above.
+constexpr int PAWN_CANDIDATE_START  =   64;
+// The passed pawns in play (1.9): tables by the passer's relative rank, read
+// like PASSED_BONUS, two or three rows to a group (the W_PASSER_* offsets
+// below): each king's distance to the square in front of the passer; the
+// square in front blocked or safe, and the path to promotion safe; a rook or
+// queen behind the passer, of its side or of the enemy's.
+constexpr int PASSER_KING_START     =   80;
+constexpr int PASSER_PATH_START     =  112;
+constexpr int PASSER_ROOK_START     =  160;
+// The four mobility tables, one per piece kind: one (MG, EG) pair per number
+// of squares reached (see the MOBILITY_MAX_* constants below and the piece
+// sweep of the evaluation walk).
+constexpr int MOBILITY_KNIGHT_START =  192;
+constexpr int MOBILITY_BISHOP_START =  210;
+constexpr int MOBILITY_ROOK_START   =  238;
+constexpr int MOBILITY_QUEEN_START  =  268;
+constexpr int ROOK_BONUSES_START    =  324;
+constexpr int BISHOP_PAIR_START     =  336;
+constexpr int KNIGHT_OUTPOST_START  =  338;
+// Minor-piece group (1.9): a knight one move from an outpost, a knight or
+// bishop behind a pawn of its side or blocking an enemy pawn, a bishop's own
+// pawns on its colour and a bishop on a long diagonal: 8 pairs = 16 slots.
+// See the W_MINOR_* offsets below and the minor pieces of the evaluation
+// walk in eval.cpp.
+constexpr int MINOR_PIECES_START    =  342;
+constexpr int PST_PAWN_START        =  358;
+constexpr int PST_KNIGHT_START      =  486;
+constexpr int PST_BISHOP_START      =  614;
+constexpr int PST_ROOK_START        =  742;
+constexpr int PST_QUEEN_START       =  870;
+constexpr int PST_KING_START        =  998;
+// King-danger group (1.9), the one group of the SAFETY method: 22 terms * 2
+// phases = 44 slots (KING_DANGER_SLOTS below), whose sum for each king a
+// transform turns into a penalty. See the W_KD_* offsets below and the king
+// danger of the evaluation walk in eval.cpp.
+constexpr int KING_DANGER_START     = 1126;
+constexpr int KING_DANGER_SLOTS     =   44;
+// Piece-tropism group: 4 piece types * 4 distance buckets * 2 phases = 32
+// slots. See the W_TROP_* offsets below and the piece sweep of the
+// evaluation walk.
+constexpr int TROPISM_START         = 1170;
+// Pawn shelter/storm group: 2 file categories (king file, adjacent file) * 4
+// distance buckets * 3 kinds of pawn (own-pawn shelter, enemy storm pawn
+// free to advance, enemy storm pawn blocked by one of ours) * 2 phases = 48
+// slots. See the W_SS_* offsets below and the king terms of the evaluation
+// walk.
+constexpr int SHELTER_STORM_START   = 1202;
+// Positional batch (1.6). Features are added one at a time (or in small
+// thematic groups), each validated by self-play before inclusion; only
+// gainers stay. Currently: tempo (1 pair) + bishop outpost (2 pairs). Its
+// passed-pawn refinement became the PASSER_* groups in 1.9.
+constexpr int POSITIONAL2_START     = 1250;
+// Threat groups (1.9): what each side attacks, scored by the cheapest kind of
+// piece attacking it. A row of 7 pairs for each of pawn, minor, rook and
+// queen as that attacker, one of 3 pairs for the king, then 5 pairs of other
+// threats. See the W_THREAT_* offsets below and the threat section of the
+// evaluation walk in eval.cpp.
+constexpr int THREAT_BY_PAWN_START  = 1256;
+constexpr int THREAT_BY_MINOR_START = 1270;
+constexpr int THREAT_BY_ROOK_START  = 1284;
+constexpr int THREAT_BY_QUEEN_START = 1298;
+constexpr int THREAT_BY_KING_START  = 1312;
+constexpr int THREAT_EXTRA_START    = 1318;
+// Complexity group (1.9), the one group of the COMPLEXITY method: 4 terms * 2
+// phases = 8 slots (COMPLEXITY_SLOTS below), of which only the endgame
+// weights are read: their sum for the position is turned by a transform into
+// an adjustment of the endgame pole. See the W_CX_* offsets below and the
+// complexity of the evaluation walk in eval.cpp.
+constexpr int COMPLEXITY_START      = 1328;
+constexpr int COMPLEXITY_SLOTS      =    8;
+constexpr int NUM_WEIGHTS           = 1336;
 
 // Offsets within the PAWN_STRUCT group.
 // Use as: eval_weights[PAWN_STRUCT_START + W_PAWN_ISOLATED_MG], etc.
-constexpr int W_PAWN_ISOLATED_MG  = 0;
-constexpr int W_PAWN_ISOLATED_EG  = 1;
-constexpr int W_PAWN_DOUBLED_MG   = 2;
-constexpr int W_PAWN_DOUBLED_EG   = 3;
-constexpr int W_PAWN_BACKWARD_MG  = 4;
-constexpr int W_PAWN_BACKWARD_EG  = 5;
-constexpr int W_PAWN_CONNECTED_MG = 6;
-constexpr int W_PAWN_CONNECTED_EG = 7;
-// slots 8..15 reserved (alignment to 16 / future expansion)
+// The EXPOSED pairs are added on top of ISOLATED and BACKWARD, for the pawns
+// of those two kinds that are not passed and have no enemy pawn in front of
+// them on their file.
+constexpr int W_PAWN_ISOLATED_MG         =  0;
+constexpr int W_PAWN_ISOLATED_EG         =  1;
+constexpr int W_PAWN_DOUBLED_MG          =  2;
+constexpr int W_PAWN_DOUBLED_EG          =  3;
+constexpr int W_PAWN_BACKWARD_MG         =  4;
+constexpr int W_PAWN_BACKWARD_EG         =  5;
+constexpr int W_PAWN_ISOLATED_EXPOSED_MG =  6;
+constexpr int W_PAWN_ISOLATED_EXPOSED_EG =  7;
+constexpr int W_PAWN_BACKWARD_EXPOSED_MG =  8;
+constexpr int W_PAWN_BACKWARD_EXPOSED_EG =  9;
+constexpr int W_PAWN_WEAK_LEVER_MG       = 10;
+constexpr int W_PAWN_WEAK_LEVER_EG       = 11;
+constexpr int W_PAWN_ISLAND_MG           = 12;
+constexpr int W_PAWN_ISLAND_EG           = 13;
+// slots 14..15 reserved (future expansion)
 
-// Offsets within the MOBILITY group.
-// Use as: eval_weights[MOBILITY_START + W_MOBILITY_KNIGHT_MG], etc.
-constexpr int W_MOBILITY_KNIGHT_MG = 0;
-constexpr int W_MOBILITY_KNIGHT_EG = 1;
-constexpr int W_MOBILITY_BISHOP_MG = 2;
-constexpr int W_MOBILITY_BISHOP_EG = 3;
-constexpr int W_MOBILITY_ROOK_MG   = 4;
-constexpr int W_MOBILITY_ROOK_EG   = 5;
-constexpr int W_MOBILITY_QUEEN_MG  = 6;
-constexpr int W_MOBILITY_QUEEN_EG  = 7;
+// The mobility tables (MOBILITY_KNIGHT .. MOBILITY_QUEEN). A table holds one
+// (MG, EG) pair for each number of squares a piece of its kind can reach in
+// its side's mobility area, from 0 up to MOBILITY_MAX_* below: the most the
+// kind reaches on an empty board (a knight, bishop or queen in the centre, a
+// rook anywhere). The pair for n squares has its MG weight at offset n * 2.
+// Use as: eval_weights[MOBILITY_ROOK_START + n * 2] (MG), + 1 (EG).
+constexpr int MOBILITY_MAX_KNIGHT = 8;
+constexpr int MOBILITY_MAX_BISHOP = 13;
+constexpr int MOBILITY_MAX_ROOK   = 14;
+constexpr int MOBILITY_MAX_QUEEN  = 27;
 
-// Offsets within the ROOK_BONUSES group.
+// Offsets within the ROOK_BONUSES group. Each pair is scored once per rook,
+// but DEFENDS_*: once for each rook of its side that the rook defends.
+//   OPEN_FILE, SEMI_OPEN_FILE: no pawn on the rook's file, or enemy pawns
+//     only.
+//   ON_7TH: a rook on its relative seventh rank with enemy pawns on that
+//     rank, or the enemy king on its back rank. Until 1.9 any rook there.
+//   DEFENDS_FILE, DEFENDS_RANK (1.9): a rook of its side that the rook
+//     defends along its file, or along its rank.
+//   TRAPPED (1.9): a rook boxed in by its own king on their back rank; see
+//     the piece sweep of the evaluation walk in eval.cpp.
 constexpr int W_ROOK_OPEN_FILE_MG      = 0;
 constexpr int W_ROOK_OPEN_FILE_EG      = 1;
 constexpr int W_ROOK_SEMI_OPEN_FILE_MG = 2;
 constexpr int W_ROOK_SEMI_OPEN_FILE_EG = 3;
 constexpr int W_ROOK_ON_7TH_MG         = 4;
 constexpr int W_ROOK_ON_7TH_EG         = 5;
+constexpr int W_ROOK_DEFENDS_FILE_MG   = 6;
+constexpr int W_ROOK_DEFENDS_FILE_EG   = 7;
+constexpr int W_ROOK_DEFENDS_RANK_MG   = 8;
+constexpr int W_ROOK_DEFENDS_RANK_EG   = 9;
+constexpr int W_ROOK_TRAPPED_MG        = 10;
+constexpr int W_ROOK_TRAPPED_EG        = 11;
 
 // Offsets within the BISHOP_PAIR group.
 constexpr int W_BISHOP_PAIR_MG = 0;
 constexpr int W_BISHOP_PAIR_EG = 1;
 
-// Offsets within the KNIGHT_OUTPOST group.
+// Offsets within the KNIGHT_OUTPOST group: a knight on an outpost that no
+// pawn of ours defends (REACHABLE), or that one does (SUPPORTED).
 constexpr int W_KNIGHT_OUTPOST_REACHABLE_MG = 0;
 constexpr int W_KNIGHT_OUTPOST_REACHABLE_EG = 1;
 constexpr int W_KNIGHT_OUTPOST_SUPPORTED_MG = 2;
 constexpr int W_KNIGHT_OUTPOST_SUPPORTED_EG = 3;
 
-// Offsets within the KING_SAFETY group.
-// Use as: eval_weights[KING_SAFETY_START + W_KS_ATTACKER_KNIGHT_MG], etc.
+// Offsets within the MINOR_PIECES group (1.9). Each pair is scored once per
+// piece, but the bishop's pawns: once per pawn, for each bishop. "Ours" is
+// the piece's side.
+//   KNIGHT_TO_OUTPOST: a knight not on an outpost that can jump to one that a
+//     pawn of ours defends, with none of our pieces on it.
+//   KNIGHT_BEHIND, BISHOP_BEHIND: a pawn of ours on the square in front of
+//     the piece.
+//   KNIGHT_BLOCKS, BISHOP_BLOCKS: an enemy pawn on the square in front of the
+//     piece, which the piece stops.
+//   BISHOP_PAWNS: a pawn of ours on a square of the bishop's colour.
+//   BISHOP_FIXED: one of those pawns with an enemy pawn on the square in
+//     front of it.
+//   BISHOP_LONG_DIAGONAL: a bishop on a long diagonal that sees both of its
+//     central squares, or stands on one and sees the other, pawns alone
+//     counted as blockers.
+constexpr int W_MINOR_KNIGHT_TO_OUTPOST_MG    =  0;
+constexpr int W_MINOR_KNIGHT_TO_OUTPOST_EG    =  1;
+constexpr int W_MINOR_KNIGHT_BEHIND_MG        =  2;
+constexpr int W_MINOR_KNIGHT_BEHIND_EG        =  3;
+constexpr int W_MINOR_KNIGHT_BLOCKS_MG        =  4;
+constexpr int W_MINOR_KNIGHT_BLOCKS_EG        =  5;
+constexpr int W_MINOR_BISHOP_BEHIND_MG        =  6;
+constexpr int W_MINOR_BISHOP_BEHIND_EG        =  7;
+constexpr int W_MINOR_BISHOP_BLOCKS_MG        =  8;
+constexpr int W_MINOR_BISHOP_BLOCKS_EG        =  9;
+constexpr int W_MINOR_BISHOP_PAWNS_MG         = 10;
+constexpr int W_MINOR_BISHOP_PAWNS_EG         = 11;
+constexpr int W_MINOR_BISHOP_FIXED_MG         = 12;
+constexpr int W_MINOR_BISHOP_FIXED_EG         = 13;
+constexpr int W_MINOR_BISHOP_LONG_DIAGONAL_MG = 14;
+constexpr int W_MINOR_BISHOP_LONG_DIAGONAL_EG = 15;
+
+// Offsets within the KING_DANGER group, the group of the SAFETY method (see
+// WeightMethod, by the WEIGHT_GROUPS table below).
+// Use as: eval_weights[KING_DANGER_START + W_KD_SAFE_CHECK_QUEEN_MG], etc.
 //
-// King safety is expressed as a SUM OF LINEAR TERMS so it can be fitted from game data
-// (the fitting process optimises a strictly linear model; a quadratic penalty cannot be
-// fit directly). Two complementary families of terms:
+// King danger measures, for each king, how exposed it is to an attack, and
+// turns the measure into a penalty that grows faster than the measure: an
+// attack is more than the sum of its pieces and its threats, which a sum of
+// independent terms cannot express. Each term is a count times a weight
+// pair, as in every group, but the products go to sums of the king's own,
+// SUM_MG and SUM_EG, not to the score; the transform below turns the sums
+// into the penalty.
 //
-//   (a) Per-attacker-type weight: one weight per enemy piece type that
-//       attacks the defender's king zone. Replaces the old hand-set
-//       KING_ATTACK_WEIGHT[] table.
+// The gate. A king has sums only when an attack on it has the material for
+// it: two enemy knights, bishops, rooks or queens reach its zone -- the
+// king's square and its neighbours, 4 to 9 squares --, or one does and the
+// enemy still has a queen. Any other king is in no danger, and the group
+// adds nothing for it.
 //
-//   (b) Attacker-count buckets: one weight per distinct count of attacking
-//       pieces (1, 2, 3, 4-or-more). Each bucket is a binary feature
-//       ("exactly N attackers present" -> 1), which keeps the model linear
-//       while letting the fit make three attackers cost far more than three
-//       times one attacker. This recovers the non-linearity the old quadratic
-//       captured, but with a structural ceiling (the 4+ bucket) instead of an
-//       unbounded square -- so the runaway penalties that sank the 1.5
-//       attempt (thousands of cp) cannot occur by construction.
+// The terms, counted for the king of side `us`; a positive weight adds to
+// its danger, a negative one takes from it:
+//   BIAS              1, always: lets the fit move the sums of every king.
+//   ATTACKER_*        the enemy knights, bishops, rooks and queens whose
+//                     attacks reach the zone, by kind.
+//   ZONE_ATTACKS      the zone squares each of those pieces attacks, summed
+//                     over the pieces, times 36 / the zone's number of
+//                     squares: times 4 for a zone of 9, 6 for one of 6 on an
+//                     edge, 9 for one of 4 in a corner, so that the count
+//                     measures the share of the zone under attack (36 is the
+//                     least number that all three sizes divide).
+//   WEAK_RING         the squares next to the king that the enemy attacks
+//                     and that only the king defends.
+//   SAFE_CHECK_*      for each kind, the squares from which an enemy piece of
+//                     that kind would give check, that one of them reaches
+//                     now, that we do not attack and that no enemy piece
+//                     stands on: checks it can give without being taken.
+//   UNSAFE_CHECK      the checking squares the enemy pieces reach that we do
+//                     attack, all kinds together (still with no enemy piece
+//                     on them).
+//   NO_QUEEN          1 when the enemy has no queen.
+//   PINNED            our pieces, pawns aside, pinned to our king.
+//   DISCOVERED        the enemy pieces and pawns that stand alone between our
+//                     king and an enemy slider on its line: moving off the
+//                     line gives check.
+//   FLANK_ATTACKS     the squares of the king's flank that the enemy attacks.
+//                     The flank is three files, the king's and the two
+//                     beside it -- for a king on the a- or the h-file, the
+//                     three files nearest that edge --, on our five ranks: 1
+//                     to 5 for White, 8 to 4 for Black.
+//   FLANK_DOUBLE      the flank squares the enemy attacks twice.
+//   DEFENDERS         our knights and bishops in the king zone.
+//   OPEN_KFILE,       the king's file with no pawn at all (open), or with no
+//   SEMI_KFILE          pawn of ours but an enemy one (semi-open): 0 or 1.
+//   OPEN_AFILE,       the same for the files beside the king: 0 to 2 each.
+//   SEMI_AFILE
 //
-// The total king-safety contribution for one king is therefore:
-//   sum over attacking pieces of attacker_weight[piece_type]
-//   + count_bucket_weight[min(num_attackers, 4)]      (only when >= 1)
-//
-// All weights are tapered (MG, EG). King safety naturally matters in the
-// middlegame and fades in the endgame; rather than hard-coding that with an
-// early return, the EG weights are simply free to tune toward ~0, and the
-// phase blend in score_from_trace / evaluate handles the fade.
-constexpr int W_KS_ATTACKER_KNIGHT_MG = 0;
-constexpr int W_KS_ATTACKER_KNIGHT_EG = 1;
-constexpr int W_KS_ATTACKER_BISHOP_MG = 2;
-constexpr int W_KS_ATTACKER_BISHOP_EG = 3;
-constexpr int W_KS_ATTACKER_ROOK_MG   = 4;
-constexpr int W_KS_ATTACKER_ROOK_EG   = 5;
-constexpr int W_KS_ATTACKER_QUEEN_MG  = 6;
-constexpr int W_KS_ATTACKER_QUEEN_EG  = 7;
-// Attacker-count buckets. Index by min(num_attackers, 4); a count of 0 has no
-// slot (no attackers -> no king-safety penalty), so bucket 1 is the first.
-constexpr int W_KS_COUNT_1_MG     =  8;
-constexpr int W_KS_COUNT_1_EG     =  9;
-constexpr int W_KS_COUNT_2_MG     = 10;
-constexpr int W_KS_COUNT_2_EG     = 11;
-constexpr int W_KS_COUNT_3_MG     = 12;
-constexpr int W_KS_COUNT_3_EG     = 13;
-constexpr int W_KS_COUNT_4PLUS_MG = 14;
-constexpr int W_KS_COUNT_4PLUS_EG = 15;
+// The transform (THE KING DANGER in eval.cpp): with SUM_MG and SUM_EG the
+// king's two sums,
+//   middlegame penalty = SUM_MG * SUM_MG / KING_DANGER_MG_DIVISOR
+//   endgame penalty    = SUM_EG / KING_DANGER_EG_DIVISOR
+// each when its sum is positive and 0 otherwise -- a negative sum is a safe
+// king, not a bonus --, each rounded down, and subtracted from the king's
+// side, as every penalty is, before the single blend. The square makes the
+// penalty grow faster than the danger; in the endgame, where an attack on
+// the king rarely decides, the penalty stays linear.
+constexpr int W_KD_BIAS_MG              =  0;
+constexpr int W_KD_BIAS_EG              =  1;
+constexpr int W_KD_ATTACKER_KNIGHT_MG   =  2;
+constexpr int W_KD_ATTACKER_KNIGHT_EG   =  3;
+constexpr int W_KD_ATTACKER_BISHOP_MG   =  4;
+constexpr int W_KD_ATTACKER_BISHOP_EG   =  5;
+constexpr int W_KD_ATTACKER_ROOK_MG     =  6;
+constexpr int W_KD_ATTACKER_ROOK_EG     =  7;
+constexpr int W_KD_ATTACKER_QUEEN_MG    =  8;
+constexpr int W_KD_ATTACKER_QUEEN_EG    =  9;
+constexpr int W_KD_ZONE_ATTACKS_MG      = 10;
+constexpr int W_KD_ZONE_ATTACKS_EG      = 11;
+constexpr int W_KD_WEAK_RING_MG         = 12;
+constexpr int W_KD_WEAK_RING_EG         = 13;
+constexpr int W_KD_SAFE_CHECK_KNIGHT_MG = 14;
+constexpr int W_KD_SAFE_CHECK_KNIGHT_EG = 15;
+constexpr int W_KD_SAFE_CHECK_BISHOP_MG = 16;
+constexpr int W_KD_SAFE_CHECK_BISHOP_EG = 17;
+constexpr int W_KD_SAFE_CHECK_ROOK_MG   = 18;
+constexpr int W_KD_SAFE_CHECK_ROOK_EG   = 19;
+constexpr int W_KD_SAFE_CHECK_QUEEN_MG  = 20;
+constexpr int W_KD_SAFE_CHECK_QUEEN_EG  = 21;
+constexpr int W_KD_UNSAFE_CHECK_MG      = 22;
+constexpr int W_KD_UNSAFE_CHECK_EG      = 23;
+constexpr int W_KD_NO_QUEEN_MG          = 24;
+constexpr int W_KD_NO_QUEEN_EG          = 25;
+constexpr int W_KD_PINNED_MG            = 26;
+constexpr int W_KD_PINNED_EG            = 27;
+constexpr int W_KD_DISCOVERED_MG        = 28;
+constexpr int W_KD_DISCOVERED_EG        = 29;
+constexpr int W_KD_FLANK_ATTACKS_MG     = 30;
+constexpr int W_KD_FLANK_ATTACKS_EG     = 31;
+constexpr int W_KD_FLANK_DOUBLE_MG      = 32;
+constexpr int W_KD_FLANK_DOUBLE_EG      = 33;
+constexpr int W_KD_DEFENDERS_MG         = 34;
+constexpr int W_KD_DEFENDERS_EG         = 35;
+constexpr int W_KD_OPEN_KFILE_MG        = 36;
+constexpr int W_KD_OPEN_KFILE_EG        = 37;
+constexpr int W_KD_SEMI_KFILE_MG        = 38;
+constexpr int W_KD_SEMI_KFILE_EG        = 39;
+constexpr int W_KD_OPEN_AFILE_MG        = 40;
+constexpr int W_KD_OPEN_AFILE_EG        = 41;
+constexpr int W_KD_SEMI_AFILE_MG        = 42;
+constexpr int W_KD_SEMI_AFILE_EG        = 43;
+static_assert(W_KD_SEMI_AFILE_EG + 1 == KING_DANGER_SLOTS,
+              "the KING_DANGER offsets fill the group's slots");
+
+// The transform's divisors (see above).
+constexpr int KING_DANGER_MG_DIVISOR = 1024;
+constexpr int KING_DANGER_EG_DIVISOR = 16;
 
 // Offsets within the TROPISM group.
 // Use as: eval_weights[TROPISM_START + W_TROP_KNIGHT_D1_MG], etc.
@@ -491,35 +761,45 @@ constexpr int W_TROP_QUEEN_D4_EG  = 31;
 // Offsets within the SHELTER_STORM group.
 // Use as: eval_weights[SHELTER_STORM_START + W_SS_SHELTER_KFILE_D1_MG], etc.
 //
-// Pawn shelter/storm scores the pawns in front of each king. Two phenomena,
+// Pawn shelter/storm scores the pawns in front of each king: on the king's
+// file and the two files beside it, the pawns on the king's rank or ahead of
+// it, for its side (above the king for White, below it for Black). A pawn
+// behind the king neither shelters it nor storms it. Three kinds of pawn,
 // kept as separate tunable families:
 //
-//   SHELTER (own pawns): for each of the three files around the king (the
-//     king's own file and the two adjacent files), the friendly pawn nearest
-//     the king shelters it. The nearer that pawn, the better the shelter.
-//     Distance is the rank gap between the pawn and the king, bucketed into
-//     {1, 2, 3, 4+}. A file with NO friendly pawn maps to the 4+ bucket -- an
-//     open file in front of the king is the worst shelter, modelled as a pawn
-//     infinitely far away (no extra "missing" slot needed).
+//   SHELTER (own pawns): on each of the three files, the friendly pawn
+//     nearest the king shelters it. The nearer that pawn, the better the
+//     shelter. Distance is the number of ranks between the pawn and the
+//     king, bucketed into {1, 2, 3, 4+}; a pawn beside the king, on its
+//     rank, is in the first bucket. A file with NO friendly pawn in front
+//     maps to the 4+ bucket -- an open file in front of the king is the
+//     worst shelter, modelled as a pawn infinitely far away (no extra
+//     "missing" slot needed).
 //
-//   STORM (enemy pawns): for the same three files, the enemy pawn most
-//     advanced toward our king leads the storm. The nearer that pawn, the
-//     greater the threat. Same {1, 2, 3, 4+} distance buckets. A file with no
-//     enemy pawn contributes nothing (no storm on that file).
+//   STORM and BLOCKED (enemy pawns): on the same three files, the enemy pawn
+//     nearest the king leads the storm. The nearer that pawn, the greater
+//     the threat. Same {1, 2, 3, 4+} distance buckets. A storm pawn that one
+//     of our pawns blocks -- ours stands on the square the storm pawn would
+//     advance to -- cannot advance before a capture changes the files, so it
+//     has weights of its own: STORM for a storm pawn free to advance,
+//     BLOCKED for a blocked one. A file with no enemy pawn in front
+//     contributes nothing.
 //
 // File category: the king's own file is more critical than the adjacent
 // files, so it has its own weights; the two adjacent files share one set.
-// That gives 2 categories x 4 buckets x 2 phenomena = 16 logical terms, each
-// a (MG, EG) pair = 32 slots.
+// That gives 2 categories x 4 buckets x 3 kinds = 24 logical terms, each a
+// (MG, EG) pair = 48 slots. One of them never occurs: a blocked storm pawn
+// one rank from the king on its own file, whose blocker would have to stand
+// on the king's square (W_SS_BLOCKED_KFILE_D1); its weights stay 0.
 //
 // All tapered. Both kings are scored; evaluate() adds White's contribution
 // and subtracts Black's, folding the raw MG/EG into the single end blend, so
-// evaluate() and score_from_trace() stay bit-identical. The king section of
-// the evaluation walk in eval.cpp computes the term once, for evaluate(), the
-// trace and the breakdown alike.
+// evaluate() and score_from_trace() stay bit-identical. The king terms of
+// the evaluation walk in eval.cpp compute the group once, for evaluate(),
+// the trace and the breakdown alike.
 //
 // Layout: SHELTER first (king-file buckets, then adjacent-file buckets), then
-// STORM (same order).
+// STORM, then BLOCKED (same order).
 constexpr int W_SS_SHELTER_KFILE_D1_MG = 0;
 constexpr int W_SS_SHELTER_KFILE_D1_EG = 1;
 constexpr int W_SS_SHELTER_KFILE_D2_MG = 2;
@@ -552,48 +832,22 @@ constexpr int W_SS_STORM_AFILE_D3_MG   = 28;
 constexpr int W_SS_STORM_AFILE_D3_EG   = 29;
 constexpr int W_SS_STORM_AFILE_D4_MG   = 30;  // distance 4+ (no enemy pawn = no term)
 constexpr int W_SS_STORM_AFILE_D4_EG   = 31;
-
-// Offsets within the KING_SAFETY_V2 group.
-// Use as: eval_weights[KING_SAFETY_V2_START + W_KSV2_OPENFILE_KING_MG], etc.
-//
-// Two families fold into king safety here, both scored per king and tapered:
-//
-//   OPEN FILES toward the king: a file with no pawns at all (fully open) or no
-//     friendly pawns (semi-open) lets enemy rooks/queens bear down on the king.
-//     For the king's file and the two adjacent files, classify each as open or
-//     semi-open (a file with a friendly pawn is closed and scores nothing). The
-//     king's file is more critical than the adjacent files, so it has its own
-//     pair of weights. 2 states (open, semi-open) x 2 file categories (king,
-//     adjacent) = 4 logical terms.
-//
-//   SAFE CHECKS: squares from which an enemy piece could deliver check WITHOUT
-//     being captured -- i.e. a checking square the enemy actually attacks that
-//     is NOT defended by the king's side. The defender's full attack map
-//     (built once by the piece sweep of the evaluation walk) decides "safe".
-//     One weight per checking piece type (knight, bishop, rook, queen); a
-//     queen safe-check is the most dangerous. 4 logical terms.
-//
-// 8 logical terms total, each a (MG, EG) pair = 16 slots. Weights are penalties
-// (expected negative for the defender); evaluate() adds White's contribution
-// and subtracts Black's, folding the raw MG/EG into the single end blend so
-// evaluate() and score_from_trace() stay bit-identical. The king section of the
-// evaluation walk in eval.cpp computes both families once for every consumer.
-constexpr int W_KSV2_OPENFILE_KING_MG  = 0;   // fully-open file on the king's file
-constexpr int W_KSV2_OPENFILE_KING_EG  = 1;
-constexpr int W_KSV2_OPENFILE_ADJ_MG   = 2;   // fully-open file on an adjacent file
-constexpr int W_KSV2_OPENFILE_ADJ_EG   = 3;
-constexpr int W_KSV2_SEMIFILE_KING_MG  = 4;   // semi-open (no friendly pawn) king's file
-constexpr int W_KSV2_SEMIFILE_KING_EG  = 5;
-constexpr int W_KSV2_SEMIFILE_ADJ_MG   = 6;   // semi-open adjacent file
-constexpr int W_KSV2_SEMIFILE_ADJ_EG   = 7;
-constexpr int W_KSV2_SAFECHECK_N_MG    = 8;   // safe knight check available
-constexpr int W_KSV2_SAFECHECK_N_EG    = 9;
-constexpr int W_KSV2_SAFECHECK_B_MG    = 10;  // safe bishop check
-constexpr int W_KSV2_SAFECHECK_B_EG    = 11;
-constexpr int W_KSV2_SAFECHECK_R_MG    = 12;  // safe rook check
-constexpr int W_KSV2_SAFECHECK_R_EG    = 13;
-constexpr int W_KSV2_SAFECHECK_Q_MG    = 14;  // safe queen check
-constexpr int W_KSV2_SAFECHECK_Q_EG    = 15;
+constexpr int W_SS_BLOCKED_KFILE_D1_MG = 32;  // never occurs (see above)
+constexpr int W_SS_BLOCKED_KFILE_D1_EG = 33;
+constexpr int W_SS_BLOCKED_KFILE_D2_MG = 34;
+constexpr int W_SS_BLOCKED_KFILE_D2_EG = 35;
+constexpr int W_SS_BLOCKED_KFILE_D3_MG = 36;
+constexpr int W_SS_BLOCKED_KFILE_D3_EG = 37;
+constexpr int W_SS_BLOCKED_KFILE_D4_MG = 38;
+constexpr int W_SS_BLOCKED_KFILE_D4_EG = 39;
+constexpr int W_SS_BLOCKED_AFILE_D1_MG = 40;
+constexpr int W_SS_BLOCKED_AFILE_D1_EG = 41;
+constexpr int W_SS_BLOCKED_AFILE_D2_MG = 42;
+constexpr int W_SS_BLOCKED_AFILE_D2_EG = 43;
+constexpr int W_SS_BLOCKED_AFILE_D3_MG = 44;
+constexpr int W_SS_BLOCKED_AFILE_D3_EG = 45;
+constexpr int W_SS_BLOCKED_AFILE_D4_MG = 46;
+constexpr int W_SS_BLOCKED_AFILE_D4_EG = 47;
 
 // Offsets within the POSITIONAL2 group (1.6 positional batch, built up one
 // feature at a time). Use as eval_weights[POSITIONAL2_START + W_POS2_*].
@@ -610,49 +864,135 @@ constexpr int W_POS2_BOUTPOST_REACH_MG = 2;
 constexpr int W_POS2_BOUTPOST_REACH_EG = 3;
 constexpr int W_POS2_BOUTPOST_SUPP_MG  = 4;
 constexpr int W_POS2_BOUTPOST_SUPP_EG  = 5;
-//   PASSED-PAWN KING PROXIMITY: for each friendly passed pawn, the Chebyshev
-//     distance from each king to the pawn. own_king_dist is summed over our
-//     passers (weight expected negative: our king far from our passer is bad);
-//     enemy_king_dist likewise (weight expected positive: enemy king far is
-//     good for us). Tapered -- matters in the endgame, ~0 in the middlegame.
-constexpr int W_POS2_PASSER_OWN_KDIST_MG   = 6;
-constexpr int W_POS2_PASSER_OWN_KDIST_EG   = 7;
-constexpr int W_POS2_PASSER_ENEMY_KDIST_MG = 8;
-constexpr int W_POS2_PASSER_ENEMY_KDIST_EG = 9;
-//   PASSED-PAWN REFINEMENT (continued): blockade, free path, protected.
-//     blocked_minor/major: an enemy piece sits on the pawn's stop square,
-//       neutralizing it (penalty to the passer's side; a minor blockades more
-//       efficiently than a major). free_path: every square ahead to promotion
-//       is empty (bonus). protected: a friendly pawn defends the passer (bonus).
-constexpr int W_POS2_PASSER_BLOCKED_MINOR_MG = 10;
-constexpr int W_POS2_PASSER_BLOCKED_MINOR_EG = 11;
-constexpr int W_POS2_PASSER_BLOCKED_MAJOR_MG = 12;
-constexpr int W_POS2_PASSER_BLOCKED_MAJOR_EG = 13;
-constexpr int W_POS2_PASSER_FREE_PATH_MG     = 14;
-constexpr int W_POS2_PASSER_FREE_PATH_EG     = 15;
-constexpr int W_POS2_PASSER_PROTECTED_MG     = 16;
-constexpr int W_POS2_PASSER_PROTECTED_EG     = 17;
 
-// Offsets within the THREAT group (1.7).
-// Use as eval_weights[THREAT_START + W_THREAT_*].
+// Offsets of the rows within the passed-pawn groups (1.9). Each row is a
+// table by the passer's relative rank, read like PASSED_BONUS: the pair of
+// rank r at the row's offset + r*2, MG then EG. No passer stands on rank 0
+// or 7, so those pairs of every row stay 0. "In front" is the passer's stop
+// square, the one it would advance to.
+//   PASSER_KING: the Chebyshev distance from our king to the square in front
+//     (OWN), and from the enemy king (ENEMY), each in the pair of the
+//     passer's rank.
+//   PASSER_PATH: an enemy piece on the square in front (BLOCKED); the square
+//     in front empty, and either attacked by no enemy piece or king or held
+//     by us (SAFE_ADVANCE: see the held squares of the evaluation walk);
+//     every square from there to promotion empty and attacked by no enemy
+//     piece, pawn or king (SAFE_PATH).
+//   PASSER_ROOK: the first piece behind the passer on its file is a rook or a
+//     queen of its side (OWN: it supports the advance) or of the enemy's
+//     (ENEMY: it attacks the pawn from behind).
+constexpr int W_PASSER_KING_OWN     =  0;
+constexpr int W_PASSER_KING_ENEMY   = 16;
+constexpr int W_PASSER_BLOCKED      =  0;
+constexpr int W_PASSER_SAFE_ADVANCE = 16;
+constexpr int W_PASSER_SAFE_PATH    = 32;
+constexpr int W_PASSER_ROOK_OWN     =  0;
+constexpr int W_PASSER_ROOK_ENEMY   = 16;
+
+// Offsets within the threat groups (1.9).
 //
-// Threats are counted by ATTACKER TYPE and VICTIM CLASS rather than as one
-// generic "attacked piece" term, because their meanings differ: a pawn
-// attacking a knight usually wins a tempo or material outright, while a
-// rook attacking a queen mostly gains time. Each family gets its own
-// tunable weight pair.
-constexpr int W_THREAT_PAWN_ON_MINOR_MG  =  0;
-constexpr int W_THREAT_PAWN_ON_MINOR_EG  =  1;
-constexpr int W_THREAT_PAWN_ON_MAJOR_MG  =  2;
-constexpr int W_THREAT_PAWN_ON_MAJOR_EG  =  3;
-constexpr int W_THREAT_MINOR_ON_MAJOR_MG =  4;
-constexpr int W_THREAT_MINOR_ON_MAJOR_EG =  5;
-constexpr int W_THREAT_ROOK_ON_QUEEN_MG  =  6;
-constexpr int W_THREAT_ROOK_ON_QUEEN_EG  =  7;
-constexpr int W_THREAT_HANGING_MG        =  8;
-constexpr int W_THREAT_HANGING_EG        =  9;
-constexpr int W_THREAT_PAWN_PUSH_MG      = 10;
-constexpr int W_THREAT_PAWN_PUSH_EG      = 11;
+// Each enemy piece we attack -- and each enemy pawn we attack that its side
+// does not hold -- is scored once, in the row of the cheapest kind of piece
+// attacking it: a pawn, else a minor, else a rook, else a queen, else the
+// king. Its cell in the row says what it is and whether it is held: its side
+// holds its square when it defends the square with a pawn, or at least as
+// often as we attack it, counting up to two attacks. A piece attacked by a
+// cheaper one is in trouble held or not; a loose one can be taken.
+//
+// The rows of the pawn, the minor, the rook and the queen share these
+// offsets. Use as eval_weights[THREAT_BY_ROOK_START + W_THREAT_MINOR_LOOSE_MG],
+// etc. A held pawn has no cell: nothing is at stake, and a pawn against a
+// held pawn is pawn structure.
+constexpr int W_THREAT_PAWN_LOOSE_MG  =  0;
+constexpr int W_THREAT_PAWN_LOOSE_EG  =  1;
+constexpr int W_THREAT_MINOR_HELD_MG  =  2;   // minor: a knight or a bishop
+constexpr int W_THREAT_MINOR_HELD_EG  =  3;
+constexpr int W_THREAT_MINOR_LOOSE_MG =  4;
+constexpr int W_THREAT_MINOR_LOOSE_EG =  5;
+constexpr int W_THREAT_ROOK_HELD_MG   =  6;
+constexpr int W_THREAT_ROOK_HELD_EG   =  7;
+constexpr int W_THREAT_ROOK_LOOSE_MG  =  8;
+constexpr int W_THREAT_ROOK_LOOSE_EG  =  9;
+constexpr int W_THREAT_QUEEN_HELD_MG  = 10;
+constexpr int W_THREAT_QUEEN_HELD_EG  = 11;
+constexpr int W_THREAT_QUEEN_LOOSE_MG = 12;
+constexpr int W_THREAT_QUEEN_LOOSE_EG = 13;
+
+// The king's row: our king can take only what is loose, and an enemy queen
+// next to our king would be giving check, so the row has three cells.
+// Use as eval_weights[THREAT_BY_KING_START + W_THREAT_KING_ON_PAWN_MG], etc.
+constexpr int W_THREAT_KING_ON_PAWN_MG  = 0;
+constexpr int W_THREAT_KING_ON_PAWN_EG  = 1;
+constexpr int W_THREAT_KING_ON_MINOR_MG = 2;
+constexpr int W_THREAT_KING_ON_MINOR_EG = 3;
+constexpr int W_THREAT_KING_ON_ROOK_MG  = 4;
+constexpr int W_THREAT_KING_ON_ROOK_EG  = 5;
+
+// The THREAT_EXTRA group, each counted for the side that threatens:
+//   RESTRICTED: a square the enemy attacks, without an enemy piece on it,
+//     that we hold: an enemy piece that moved there would be lost. Per square.
+//   KNIGHT_HIT, SLIDER_HIT: a square from which one of our knights -- or one
+//     of our bishops or rooks, on the queen's diagonals or on her ranks and
+//     files -- would attack an enemy queen: a square that piece reaches now,
+//     with none of our pieces on it, that the enemy does not hold. Per
+//     square.
+//   OVERLOAD: an enemy piece that is the only defender of two or more of the
+//     enemy pieces (not pawns) we attack. Per defender.
+//   PAWN_PUSH: an enemy piece that one of our pawns would attack after
+//     advancing one square, to an empty square no enemy pawn attacks. Per
+//     enemy piece.
+// Use as eval_weights[THREAT_EXTRA_START + W_THREAT_RESTRICTED_MG], etc.
+constexpr int W_THREAT_RESTRICTED_MG = 0;
+constexpr int W_THREAT_RESTRICTED_EG = 1;
+constexpr int W_THREAT_KNIGHT_HIT_MG = 2;
+constexpr int W_THREAT_KNIGHT_HIT_EG = 3;
+constexpr int W_THREAT_SLIDER_HIT_MG = 4;
+constexpr int W_THREAT_SLIDER_HIT_EG = 5;
+constexpr int W_THREAT_OVERLOAD_MG   = 6;
+constexpr int W_THREAT_OVERLOAD_EG   = 7;
+constexpr int W_THREAT_PAWN_PUSH_MG  = 8;
+constexpr int W_THREAT_PAWN_PUSH_EG  = 9;
+
+// Offsets within the COMPLEXITY group, the group of the COMPLEXITY method
+// (see WeightMethod, by the WEIGHT_GROUPS table below).
+// Use as: eval_weights[COMPLEXITY_START + W_CX_PAWNS_EG], etc.
+//
+// The complexity adjusts the magnitude of the endgame value by what is left
+// on the board to play with: the side ahead in an ending tends to convert
+// more often with more pawns, with pawns on both flanks and with no pieces
+// left, and less often with few pawns, all on one flank. The terms of each
+// side score what that side has; the complexity scores how much the
+// difference is likely to count. Each term is a count times a weight, as in
+// every group, but only the endgame weight of its pair is read, and the
+// products go to one sum for the position, SUM, not to the score; the
+// transform below turns SUM into the adjustment. The middlegame weights are
+// never read, and stay 0.
+//
+// The terms, counted for the position, not for a side; a positive weight
+// adds to the magnitude of the endgame value, a negative one takes from it:
+//   BIAS         1, always: lets the fit move the sum of every position.
+//   PAWNS        the pawns on the board, of both sides.
+//   FLANKS       1 when pawns, of either side, stand both on the queenside
+//                (files a to d) and on the kingside (files e to h).
+//   PAWN_ENDING  1 when neither side has a knight, bishop, rook or queen.
+//
+// The transform (THE COMPLEXITY in eval.cpp): with E the endgame value --
+// the endgame pole, every other term in it, plus material, White's view --,
+//   adjustment = sign(E) * max(SUM, -|E|)
+// added to the endgame pole before the single blend. A positive SUM moves
+// the endgame value away from 0, a negative one toward 0 but never past it:
+// the value keeps its sign or becomes 0, and a value of 0, which has no
+// sign, takes no adjustment. The middlegame pole is left as it is.
+constexpr int W_CX_BIAS_MG        = 0;
+constexpr int W_CX_BIAS_EG        = 1;
+constexpr int W_CX_PAWNS_MG       = 2;
+constexpr int W_CX_PAWNS_EG       = 3;
+constexpr int W_CX_FLANKS_MG      = 4;
+constexpr int W_CX_FLANKS_EG      = 5;
+constexpr int W_CX_PAWN_ENDING_MG = 6;
+constexpr int W_CX_PAWN_ENDING_EG = 7;
+static_assert(W_CX_PAWN_ENDING_EG + 1 == COMPLEXITY_SLOTS,
+              "the COMPLEXITY offsets fill the group's slots");
 
 // =============================================================================
 // WEIGHT GROUPS -- the layout of eval_weights[], written once
@@ -669,27 +1009,76 @@ constexpr int W_THREAT_PAWN_PUSH_EG      = 11;
 // A copy that lives elsewhere goes stale the day a group is added; that is
 // how the calibration tool once printed the threat weights under the
 // positional2 label.
+
+// How the weights of a group enter the score.
+//   NORMAL  each term adds count * weight to the poles, as it is: the poles
+//           are linear in the group's weights, and the trace's count for a
+//           slot is White's count minus Black's (EvalTrace::coefficients).
+//   SAFETY  each term adds count * weight to a sum of its own, one for each
+//           king, and the transform of the group turns each king's sums
+//           into a penalty for that king's side (KING_DANGER, above, is the
+//           one group of this method). The score is not linear in these
+//           weights, and the transform needs each king's sums apart, so the
+//           trace keeps the counts of each king (EvalTrace::king_danger),
+//           and score_from_trace() applies the transform.
+//   COMPLEXITY
+//           each term adds count * weight, its endgame weight alone, to one
+//           sum for the position, and the transform of the group turns the
+//           sum into an adjustment of the endgame pole that depends on the
+//           endgame value the other groups and material make (COMPLEXITY,
+//           above, is the one group of this method). The trace keeps the
+//           counts of the position (EvalTrace::complexity) and its material
+//           apart (EvalTrace::material), and score_from_trace() applies the
+//           transform.
+// The code that applies a transform is written for its group, so two checks
+// below tie the column to it: KING_DANGER, and no other group, is SAFETY;
+// COMPLEXITY, and no other group, is COMPLEXITY.
+enum class WeightMethod { NORMAL, SAFETY, COMPLEXITY };
+
 struct WeightGroup {
     const char* name;       // identifier, also used in banners, rows and labels
     int         start;      // first slot in eval_weights[] (an MG slot, so even)
     int         size;       // number of slots: (MG, EG) pairs, so even
     PieceType   pst_piece;  // piece of a piece-square table; NO_PIECE_TYPE otherwise
     const char* label;      // what the group holds, in one line
+    // How the group's weights enter the score: NORMAL unless the row says
+    // otherwise.
+    WeightMethod method = WeightMethod::NORMAL;
 };
 
 inline constexpr WeightGroup WEIGHT_GROUPS[] = {
     { "PAWN_STRUCT",    PAWN_STRUCT_START,     16, NO_PIECE_TYPE,
-      "isolated, doubled, backward, connected; slots 8..15 reserved" },
+      "isolated, doubled, backward; exposed isolated/backward; lever; island" },
     { "PASSED_BONUS",   PASSED_BONUS_START,    16, NO_PIECE_TYPE,
       "passed pawn by relative rank; ranks 0 and 7 unreachable, kept at 0" },
-    { "MOBILITY",       MOBILITY_START,         8, NO_PIECE_TYPE,
-      "safe squares per knight, bishop, rook, queen" },
-    { "ROOK_BONUSES",   ROOK_BONUSES_START,     6, NO_PIECE_TYPE,
-      "rook on an open file, a semi-open file, the seventh rank" },
+    { "PAWN_PHALANX",   PAWN_PHALANX_START,    16, NO_PIECE_TYPE,
+      "pawn beside a pawn of its side, by relative rank; 0 and 7 kept at 0" },
+    { "PAWN_DEFENDED",  PAWN_DEFENDED_START,   16, NO_PIECE_TYPE,
+      "pawn defended by a pawn, by relative rank; 0, 1 and 7 kept at 0" },
+    { "PAWN_CANDIDATE", PAWN_CANDIDATE_START,  16, NO_PIECE_TYPE,
+      "candidate passer by relative rank; 0, 6 and 7 kept at 0" },
+    { "PASSER_KING",    PASSER_KING_START,     32, NO_PIECE_TYPE,
+      "passer: own king, enemy king distance to its stop square, by rank" },
+    { "PASSER_PATH",    PASSER_PATH_START,     48, NO_PIECE_TYPE,
+      "passer: stop square blocked, stop square safe, path safe, by rank" },
+    { "PASSER_ROOK",    PASSER_ROOK_START,     32, NO_PIECE_TYPE,
+      "passer: rook or queen behind it, its own or the enemy's, by rank" },
+    { "MOBILITY_KNIGHT", MOBILITY_KNIGHT_START, 2 * (MOBILITY_MAX_KNIGHT + 1),
+      NO_PIECE_TYPE, "knight by number of squares reached, 0 to 8" },
+    { "MOBILITY_BISHOP", MOBILITY_BISHOP_START, 2 * (MOBILITY_MAX_BISHOP + 1),
+      NO_PIECE_TYPE, "bishop by number of squares reached, 0 to 13" },
+    { "MOBILITY_ROOK",   MOBILITY_ROOK_START,   2 * (MOBILITY_MAX_ROOK + 1),
+      NO_PIECE_TYPE, "rook by number of squares reached, 0 to 14" },
+    { "MOBILITY_QUEEN",  MOBILITY_QUEEN_START,  2 * (MOBILITY_MAX_QUEEN + 1),
+      NO_PIECE_TYPE, "queen by number of squares reached, 0 to 27" },
+    { "ROOK_BONUSES",   ROOK_BONUSES_START,    12, NO_PIECE_TYPE,
+      "rook on open, semi-open file, seventh rank; defending a rook; trapped" },
     { "BISHOP_PAIR",    BISHOP_PAIR_START,      2, NO_PIECE_TYPE,
       "both bishops on the board" },
     { "KNIGHT_OUTPOST", KNIGHT_OUTPOST_START,   4, NO_PIECE_TYPE,
       "knight outpost, reachable and pawn-supported tiers" },
+    { "MINOR_PIECES",   MINOR_PIECES_START,    16, NO_PIECE_TYPE,
+      "knight to outpost; minor behind/blocking pawn; bishop pawns, diagonal" },
     { "PST_PAWN",       PST_PAWN_START,       128, PAWN,
       "pawn square table, material folded in" },
     { "PST_KNIGHT",     PST_KNIGHT_START,     128, KNIGHT,
@@ -702,18 +1091,30 @@ inline constexpr WeightGroup WEIGHT_GROUPS[] = {
       "queen square table, material folded in" },
     { "PST_KING",       PST_KING_START,       128, KING,
       "king square table, no material fold (king value 0)" },
-    { "KING_SAFETY",    KING_SAFETY_START,     16, NO_PIECE_TYPE,
-      "king-zone attackers by type; attacker-count buckets 1, 2, 3, 4+" },
+    { "KING_DANGER",    KING_DANGER_START,     KING_DANGER_SLOTS, NO_PIECE_TYPE,
+      "king zone attackers and attacks, weak ring, checks, pins, flank, files",
+      WeightMethod::SAFETY },
     { "TROPISM",        TROPISM_START,         32, NO_PIECE_TYPE,
       "N, B, R, Q distance to the enemy king; buckets 1, 2, 3, 4+" },
-    { "SHELTER_STORM",  SHELTER_STORM_START,   32, NO_PIECE_TYPE,
-      "own-pawn shelter and enemy-pawn storm by file and distance" },
-    { "KING_SAFETY_V2", KING_SAFETY_V2_START,  16, NO_PIECE_TYPE,
-      "open and semi-open files at the king; safe checks by type" },
-    { "POSITIONAL2",    POSITIONAL2_START,     18, NO_PIECE_TYPE,
-      "tempo; bishop outpost; passer king distance, blockade, path, guard" },
-    { "THREAT",         THREAT_START,          12, NO_PIECE_TYPE,
-      "pawn on minor/major, minor on major, rook on queen, hanging, push" },
+    { "SHELTER_STORM",  SHELTER_STORM_START,   48, NO_PIECE_TYPE,
+      "pawns in front: shelter, storm free or blocked, by file and distance" },
+    { "POSITIONAL2",    POSITIONAL2_START,      6, NO_PIECE_TYPE,
+      "tempo; bishop outpost, reachable and pawn-supported" },
+    { "THREAT_BY_PAWN",  THREAT_BY_PAWN_START,  14, NO_PIECE_TYPE,
+      "cheapest attacker a pawn; loose pawn, held/loose minor, rook, queen" },
+    { "THREAT_BY_MINOR", THREAT_BY_MINOR_START, 14, NO_PIECE_TYPE,
+      "cheapest attacker a minor; loose pawn, held/loose minor, rook, queen" },
+    { "THREAT_BY_ROOK",  THREAT_BY_ROOK_START,  14, NO_PIECE_TYPE,
+      "cheapest attacker a rook; loose pawn, held/loose minor, rook, queen" },
+    { "THREAT_BY_QUEEN", THREAT_BY_QUEEN_START, 14, NO_PIECE_TYPE,
+      "cheapest attacker a queen; loose pawn, held/loose minor, rook, queen" },
+    { "THREAT_BY_KING",  THREAT_BY_KING_START,   6, NO_PIECE_TYPE,
+      "attacked by our king alone: loose pawn, minor, rook" },
+    { "THREAT_EXTRA",    THREAT_EXTRA_START,    10, NO_PIECE_TYPE,
+      "restricted squares; queen hits by knights, sliders; overload; push" },
+    { "COMPLEXITY",      COMPLEXITY_START,      COMPLEXITY_SLOTS, NO_PIECE_TYPE,
+      "bias, pawns, pawns on both flanks, pawn ending; MG slots kept at 0",
+      WeightMethod::COMPLEXITY },
 };
 
 // Number of rows in WEIGHT_GROUPS (the division counts array elements).
@@ -742,6 +1143,40 @@ static_assert(weight_groups_tile_the_array(),
               "WEIGHT_GROUPS must tile eval_weights[] exactly, in array order");
 static_assert(NUM_WEIGHTS % 2 == 0,
               "eval_weights[] holds (MG, EG) pairs");
+
+// True when KING_DANGER is the one group of the SAFETY method. The trace
+// keeps the counts of that group alone for each king (EvalTrace), and the
+// evaluation applies its transform alone, so a second SAFETY group, or a
+// KING_DANGER row of another method, has to fail here until both learn it.
+constexpr bool king_danger_is_the_safety_group() {
+    for (int g = 0; g < NUM_WEIGHT_GROUPS; g++) {
+        const WeightGroup& w = WEIGHT_GROUPS[g];
+        const bool safety = (w.method == WeightMethod::SAFETY);
+        const bool danger = (w.start == KING_DANGER_START && w.size == KING_DANGER_SLOTS);
+        if (safety != danger) return false;
+    }
+    return true;
+}
+static_assert(king_danger_is_the_safety_group(),
+              "KING_DANGER must be the one group of the SAFETY method");
+
+// True when COMPLEXITY is the one group of the COMPLEXITY method, for the
+// same reason: the trace keeps the counts of that group alone for the
+// position (EvalTrace), and the evaluation applies its transform alone, so
+// a second COMPLEXITY group, or a COMPLEXITY row of another method, has to
+// fail here until both learn it.
+constexpr bool complexity_is_the_complexity_group() {
+    for (int g = 0; g < NUM_WEIGHT_GROUPS; g++) {
+        const WeightGroup& w = WEIGHT_GROUPS[g];
+        const bool method = (w.method == WeightMethod::COMPLEXITY);
+        const bool group  = (w.start == COMPLEXITY_START
+                             && w.size == COMPLEXITY_SLOTS);
+        if (method != group) return false;
+    }
+    return true;
+}
+static_assert(complexity_is_the_complexity_group(),
+              "COMPLEXITY must be the one group of the COMPLEXITY method");
 
 // Index into WEIGHT_GROUPS of the group that owns `slot` (any slot of the
 // group, MG or EG), or -1 for a slot outside eval_weights[]. A linear scan
@@ -772,10 +1207,23 @@ constexpr int SCALE_OCB     = 48;   // opposite-coloured bishops
 constexpr int SCALE_DRAWISH = 32;   // rook vs minor, pawnless
 constexpr int SCALE_DRAWN   = 4;    // the strong side cannot force mate
 
+// A king and pawn against king that the bitbase (kpk.h) says is drawn: the
+// factor finish() applies (eval.cpp), in place of endgame_scale()'s. Not 0,
+// for the reasons above, and not SCALE_DRAWN's value, so that the "eval"
+// command can name each one's reason.
+constexpr int SCALE_KPK_DRAWN = 2;
+
 // Passed-pawn bonus is read as eval_weights[PASSED_BONUS_START + rank*2 + 0]
 // for the MG value and eval_weights[PASSED_BONUS_START + rank*2 + 1] for EG.
 // Ranks are relative to the pawn's owner (0..7): the pawn-structure section
 // of the evaluation walk mirrors Black's rank (7 - rank) before indexing.
+// PAWN_PHALANX and PAWN_DEFENDED are read the same way, from their own
+// starts. No pawn stands on relative rank 0 or 7, so neither table reads
+// those pairs, and PAWN_DEFENDED never reads rank 1 either: a pawn there has
+// no rank behind it for a defender. Those pairs stay 0. PAWN_CANDIDATE is
+// read the same way too; besides ranks 0 and 7 it never reads rank 6, since
+// every pawn there is passed: no rank ahead of it can hold an enemy pawn. The
+// rows of the PASSER_* groups follow the same rule (see W_PASSER_*).
 
 // =============================================================================
 // PIECE-SQUARE TABLE SLOTS
@@ -838,10 +1286,12 @@ inline int pst_slot(Color c, PieceType pt, Square s) {
 
 // The array itself is defined and initialised in eval.cpp. Nothing writes it
 // while the engine runs -- no UCI option or command changes a weight, and the
-// calibration tool fits its own copy of the parameters -- and two things rely
-// on that: the pawn cache in eval.cpp, whose entries are never cleared, and
-// the material and piece-square sums every Board keeps (Board::psq), which
-// are right only for the values they were added up with.
+// calibration tool fits its own copy of the parameters -- and three things
+// rely on that: the two caches of the evaluation context (EvalContext below),
+// whose entries are never cleared; the material and piece-square sums every
+// Board keeps (Board::psq), which are right only for the values they were
+// added up with; and the packed copy the evaluation adds its terms from, made
+// from this array on the first evaluation (eval.cpp).
 extern int eval_weights[NUM_WEIGHTS];
 
 // =============================================================================
@@ -876,16 +1326,28 @@ constexpr int MOPUP_CORNER_WEIGHT = 10;
 constexpr int MOPUP_PROXIMITY_WEIGHT = 5;
 
 // =============================================================================
+// KING AND PAWN AGAINST KING
+// =============================================================================
+// The bonus finish() (eval.cpp) adds to a king and pawn against king that
+// the bitbase (kpk.h) says is won, for the side with the pawn. Set by hand,
+// not tuned (see MOPUP_* above): it lifts the won positions well clear of
+// the drawn ones, which SCALE_KPK_DRAWN takes almost to 0, and keeps them
+// below the king and queen against king that promoting makes, so that the
+// promotion always raises the score.
+constexpr Score KPK_WIN_BONUS = 200;
+
+// =============================================================================
 // EVALUATION CONTEXT
 // =============================================================================
-// The state the evaluation keeps from one call to the next: the
-// pawn-structure cache. It lives here, on the evaluation side, because the
-// calibration tool links eval.cpp without the search.
+// The state the evaluation keeps from one call to the next: two caches, one
+// of pawn structures and one of the kings' pawn terms. It lives here, on the
+// evaluation side, because the calibration tool links eval.cpp without the
+// search.
 //
 // Ownership: one context per thread that calls evaluate(). The search owns
 // one (search.h) and the UCI layer another, for the fidelity checks of its
-// debug commands (uci.h), so the cache is never shared between threads and
-// needs no locking. A context is large (256 KB): keep it in static or heap
+// debug commands (uci.h), so the caches are never shared between threads and
+// need no locking. A context is large (768 KB): keep it in static or heap
 // storage, never as a local variable on a thread's stack.
 //
 // The contents are written and read only by eval.cpp; callers just hold the
@@ -893,31 +1355,63 @@ constexpr int MOPUP_PROXIMITY_WEIGHT = 5;
 
 // One entry of the pawn-structure cache. The cached values are the raw
 // White-minus-Black middlegame and endgame poles of the pawn-structure terms
-// (see the pawn-structure section of eval.cpp), which depend on pawn
-// placement alone -- exactly what Board::pawn_hash keys.
+// (see the pawn-structure section of eval.cpp) and each side's passed pawns,
+// all of which depend on pawn placement alone -- exactly what
+// Board::pawn_hash keys.
 //
-// Size: the 8-byte key aligns the entry to 8 bytes, so it occupies 16 bytes
-// whether the poles are int16 or int32. They are int32: the wider fields cost
-// nothing and hold the same int the computation produces, whatever the
-// weights, so a cached value can never differ from a computed one.
+// The poles are kept packed, as the evaluation adds them (MG + EG * 2^32,
+// see PACKED WEIGHTS in eval.cpp): the very integer the computation
+// produces, whatever the weights, so a cached value can never differ from a
+// computed one. Size: four 8-byte fields, 32 bytes.
 struct PawnCacheEntry {
-    uint64_t key;  // pawn_hash of the cached structure; 0 = empty slot
-    int32_t  mg;   // raw middlegame pole
-    int32_t  eg;   // raw endgame pole
+    uint64_t key;        // pawn_hash of the cached structure; 0 = empty slot
+    int64_t  poles;      // raw middlegame and endgame poles, packed
+    Bitboard passed[2];  // each side's passed pawns, [WHITE] / [BLACK]
 };
-static_assert(sizeof(PawnCacheEntry) == 16,
-              "PawnCacheEntry is expected to occupy exactly 16 bytes");
+static_assert(sizeof(PawnCacheEntry) == 32,
+              "PawnCacheEntry is expected to occupy exactly 32 bytes");
+
+// One entry of the king-pawn cache. The cached value is the raw
+// White-minus-Black middlegame and endgame poles, packed as in the pawn
+// cache, of one king's shelter and storm (see the king terms in eval.cpp):
+// terms that depend on where the pawns stand and where that king stands,
+// and on nothing else. The key is pawn_hash with that king's own
+// Zobrist number mixed in -- the piece_square entry of the king on its
+// square (board.h) --, so it covers the pawns and the king, and the two
+// kings of a position have different keys. Size: two 8-byte fields, 16
+// bytes.
+struct KingPawnCacheEntry {
+    uint64_t key;    // pawn_hash ^ king's piece_square entry; 0 = empty slot
+    int64_t  poles;  // raw middlegame and endgame poles, packed
+};
+static_assert(sizeof(KingPawnCacheEntry) == 16,
+              "KingPawnCacheEntry is expected to occupy exactly 16 bytes");
 
 struct EvalContext {
-    // 2^14 entries * 16 bytes = 256 KB. A power of two, so the index of a
+    // 2^14 entries * 32 bytes = 512 KB. A power of two, so the index of a
     // structure is its key masked with PAWN_CACHE_SIZE - 1.
     static constexpr int PAWN_CACHE_BITS = 14;
     static constexpr int PAWN_CACHE_SIZE = 1 << PAWN_CACHE_BITS;
 
+    // 2^14 entries * 16 bytes = 256 KB, indexed the same way by their own
+    // key. During a search about nine lookups in ten find their key; half as
+    // many entries, or twice as many, move that by about one percentage point.
+    static constexpr int KING_PAWN_CACHE_BITS = 14;
+    static constexpr int KING_PAWN_CACHE_SIZE = 1 << KING_PAWN_CACHE_BITS;
+
     // Starts zeroed: key 0 marks an empty slot. That is also the genuine key
-    // of a pawnless position, whose pawn terms are exactly (0, 0) -- the
-    // value an empty slot holds -- so the collision is exact, not lucky.
+    // of a pawnless position, whose pawn terms are exactly (0, 0) with no
+    // passed pawns -- the values an empty slot holds -- so the collision is
+    // exact, not lucky.
     PawnCacheEntry pawn_cache[PAWN_CACHE_SIZE] = {};
+
+    // Starts zeroed too, key 0 marking an empty slot. Here no position is
+    // meant to have key 0: a pawnless one has its king's own number as its
+    // key, and none of the 128 king numbers (two colors, 64 squares) is 0;
+    // any other position has key 0 only if its pawns' key equals that number
+    // -- a collision of Zobrist numbers, the chance every key of the engine
+    // takes.
+    KingPawnCacheEntry king_pawn_cache[KING_PAWN_CACHE_SIZE] = {};
 };
 
 // =============================================================================
@@ -927,11 +1421,13 @@ struct EvalContext {
 // Evaluate the position and return a score in centipawns from the perspective
 // of board.side_to_move. Positive = good for the side to move, negative = bad
 // for the side to move. The score combines material, piece-square tables,
-// king safety, pawn structure, positional factors, threats, and (in pawnless
-// winning endings) the mopup term, scaled down for drawish material. Called
-// from search at every leaf and at internal nodes that need static
-// evaluation; runs in the hot path. `ctx` is the calling thread's evaluation
-// context (see EvalContext above).
+// king safety, pawn structure, positional factors, threats, the complexity
+// of the position on its endgame part, (in pawnless winning endings) the
+// mopup term, and with only the kings and one pawn the bitbase's verdict
+// (kpk.h), scaled down for drawish material. Called from search at every
+// leaf and at internal nodes that need static evaluation; runs in the hot
+// path. `ctx` is the calling thread's evaluation context (see EvalContext
+// above).
 Score evaluate(const Board& board, EvalContext& ctx);
 
 // =============================================================================
@@ -942,29 +1438,52 @@ Score evaluate(const Board& board, EvalContext& ctx);
 //
 // Concept. The evaluation function can be written as
 //
-//     score = blend( sum_mg(coef_i * weight_i), sum_eg(coef_i * weight_i) )
+//     score = blend( sum_mg(coef_i * weight_i) - danger_mg,
+//                    sum_eg(coef_i * weight_i) - danger_eg + complexity )
 //           + additional_terms
 //
 // where each entry of `eval_weights[]` is one slot of a phase pair (MG at
 // even indices, EG at odd indices), and `coef_i` is the signed count of how
 // many times that slot was added (white contributions counted as positive,
-// black contributions as negative). The `additional_terms` cover material
-// and mopup, which lie outside the tunable array by design.
+// black contributions as negative) -- for every group of the NORMAL method.
+// The danger terms are the penalties of the one SAFETY group, KING_DANGER:
+// each king's sums of count * weight over that group's slots, through its
+// transform, White's penalty minus Black's (see the KING_DANGER offsets
+// above). The complexity is the adjustment of the one COMPLEXITY group: the
+// position's sum of count * endgame weight over that group's pairs, through
+// its transform, which reads the endgame value -- the endgame pole before
+// it, plus material (see the COMPLEXITY offsets above). The
+// `additional_terms` cover material, mopup and the KPK bonus, which lie
+// outside the tunable array by design.
 //
 // trace_evaluate() fills out the per-slot count vector `coefficients[]`,
-// the phase_mg the blend used, the `additional_score` scalar and the
-// endgame scale factor. With these and a copy of `eval_weights[]`, any
+// each king's counts of the KING_DANGER slots (`king_danger[][]`), the
+// position's counts of the COMPLEXITY slots (`complexity[]`), the phase_mg
+// the blend used, the `additional_score` scalar, the material within it and
+// the endgame scale factor. With these and a copy of `eval_weights[]`, any
 // external consumer can reconstruct the score evaluate() produced, and --
-// more importantly -- can recompute the score under a hypothetical
-// alternate weight set without re-running the full evaluate() machinery:
+// more importantly -- can recompute the score under a hypothetical alternate
+// weight set without re-running the full evaluate() machinery:
 //
 //     mg_total  = sum over MG slots of  coefficients[i] * alt_weights[i]
 //     eg_total  = sum over EG slots of  coefficients[i] * alt_weights[i]
+//     for each king, of side c (a penalty: -= for White's, += for Black's):
+//       S       = sum over the pairs p of the group of
+//                 king_danger[c][p] * alt_weights[KING_DANGER_START + 2p]
+//       T       = the same with alt_weights[KING_DANGER_START + 2p + 1]
+//       mg_total -= S * S / KING_DANGER_MG_DIVISOR   (if S > 0)
+//       eg_total -= T / KING_DANGER_EG_DIVISOR       (if T > 0)
+//     E         = eg_total + material
+//     C         = sum over the pairs p of the COMPLEXITY group of
+//                 complexity[p] * alt_weights[COMPLEXITY_START + 2p + 1]
+//     eg_total += sign(E) * max(C, -|E|)
 //     blended   = (mg_total * phase_mg + eg_total * (256 - phase_mg)) / 256
 //     score     = (blended + additional_score) * endgame_scale / SCALE_NORMAL
 //
-// (the scaling only when endgame_scale != SCALE_NORMAL; negate for Black to
-// match evaluate()'s side-to-move convention.)
+// (the danger's divisions rounding down, as their operands are positive;
+// sign(E) 0 when E is 0; the scaling only when endgame_scale !=
+// SCALE_NORMAL; negate for Black to match evaluate()'s side-to-move
+// convention.) E is what endgame_value_from_trace() below returns.
 //
 // This is what an iterative optimiser needs to do at every step.
 //
@@ -976,19 +1495,40 @@ Score evaluate(const Board& board, EvalContext& ctx);
 // where `trace` is filled by trace_evaluate(board, trace). trace_evaluate()
 // runs the same walk evaluate() runs, so the two cannot disagree about what
 // a term is; the UCI "trace" command still checks the contract at runtime on
-// the current position, which exercises the pawn cache (evaluate() uses it,
-// the trace does not) and this reconstruction formula.
+// the current position, which exercises the caches of the evaluation context
+// (evaluate() uses them, the trace does not) and this reconstruction formula.
 //
 // Layout of `coefficients`. Indices match `eval_weights[]` slot for slot,
 // so coefficients[i] is the count for weights[i]. The MG / EG roles of
 // adjacent slots are part of the array layout (see the WEIGHT_GROUPS table
-// above) and are the same for both arrays.
+// above) and are the same for both arrays. The slots of the KING_DANGER
+// group are always 0 there: their counts are in `king_danger`; and so are
+// those of the COMPLEXITY group, whose counts are in `complexity`.
 
 struct EvalTrace {
     // One slot per entry in eval_weights[]. For each weight, this stores
     // the signed contribution count for that weight in the traced position:
     // positive when the feature appears net for White, negative for Black.
+    // 0 in every slot of the KING_DANGER and COMPLEXITY groups (see
+    // king_danger and complexity below).
     int coefficients[NUM_WEIGHTS];
+
+    // The counts of the KING_DANGER group, the SAFETY method, for each king:
+    // king_danger[c][p] is how many times the king of side c had the pair
+    // at KING_DANGER_START + 2 * p added to its danger sums. Not White minus
+    // Black: [WHITE] is the white king's, [BLACK] the black king's, as the
+    // transform needs each king's sums apart. Every count of a king is 0
+    // when the gate kept the king out of the group (a gated king has its
+    // BIAS count at 1), and a sum of 0 has a penalty of 0, so no consumer
+    // needs to know the gate.
+    int king_danger[2][KING_DANGER_SLOTS / 2];
+
+    // The counts of the COMPLEXITY group, the COMPLEXITY method:
+    // complexity[p] is the count of the pair at COMPLEXITY_START + 2 * p for
+    // the position. Not White minus Black: the terms belong to neither side,
+    // and the transform gives the sum the sign of the endgame value. Only
+    // the endgame weights of the pairs are read.
+    int complexity[COMPLEXITY_SLOTS / 2];
 
     // The phase blend weight used when the trace was generated. The
     // coefficients are stored unblended (raw counts); the consumer applies
@@ -997,18 +1537,26 @@ struct EvalTrace {
     int phase_mg;
 
     // Score contribution from the terms that are NOT in eval_weights[]:
-    // material and mopup. Exact integers, outside the blend -- nothing in it
-    // is blended. From White's perspective: positive if it helps White. The
-    // final sign-flip for side to move is the caller's responsibility, just
-    // as it is in evaluate().
+    // material, mopup and the KPK bonus. Exact integers, outside the blend
+    // -- nothing in it is blended. From White's perspective: positive if it
+    // helps White. The final sign-flip for side to move is the caller's
+    // responsibility, just as it is in evaluate().
     Score additional_score;
+
+    // The material within additional_score: PIECE_VALUE summed over White's
+    // pieces minus Black's. The complexity's transform reads it, with the
+    // endgame pole, as the endgame value; it reaches the score through
+    // additional_score alone.
+    Score material;
 
     // Endgame scale factor in effect for this position (SCALE_NORMAL when
     // no drawish signature matched). Recorded here rather than recomputed
     // by the consumer so score_from_trace() needs no board. Like the mopup
     // contribution above, it is decided at trace time using the live
     // weights; a consumer plugging in a different weight set inherits that
-    // decision, which is the same approximation mopup already makes.
+    // decision, which is the same approximation mopup already makes. The
+    // bitbase's verdict on a king and pawn against king -- the KPK bonus
+    // above, or SCALE_KPK_DRAWN here -- reads no weight at all.
     int endgame_scale;
 };
 
@@ -1020,11 +1568,13 @@ struct EvalTrace {
 // and from external tooling that links against Facon.
 void trace_evaluate(const Board& board, EvalTrace& trace);
 
-// Compute the score implied by a (coefficients, phase, additional, scale)
-// trace under a given weight set. Returns the same value evaluate() would
-// return for the position the trace came from, when called with `weights`
-// equal to `eval_weights`. Provided as a building block so tooling that loads
-// its own alternate weight set can reuse the engine's blending logic exactly.
+// Compute the score implied by a (coefficients, king danger counts,
+// complexity counts, phase, additional, material, scale) trace under a given
+// weight set, by the reconstruction formula above. Returns the same value
+// evaluate() would return for the position the trace came from, when called
+// with `weights` equal to `eval_weights`. Provided as a building block so
+// tooling that loads its own alternate weight set can reuse the engine's
+// blending logic exactly.
 //
 // Convention: result is from `side_to_move`'s perspective, just like
 // evaluate(). The trace itself does not know the side to move; the caller
@@ -1032,6 +1582,15 @@ void trace_evaluate(const Board& board, EvalTrace& trace);
 Score score_from_trace(const EvalTrace& trace,
                        const int*       weights,
                        Color            side_to_move);
+
+// The endgame value of the position a trace came from, under a given weight
+// set: E of the reconstruction formula above -- the endgame pole, the king
+// danger in it and the complexity not yet, plus material --, from White's
+// perspective. It is the value the complexity's transform adjusts; with
+// `weights` equal to `eval_weights`, the value evaluate() adjusted. Provided
+// for tooling that models the transform itself, as score_from_trace() is
+// for the whole score.
+int endgame_value_from_trace(const EvalTrace& trace, const int* weights);
 
 // =============================================================================
 // EVAL BREAKDOWN (the "eval" debug command)
@@ -1050,6 +1609,14 @@ enum class MopupStatus {
     CANNOT_FORCE_MATE   // the stronger side's material cannot force mate
 };
 
+// What the king and pawn against king bitbase (kpk.h) made of the position.
+// Decided by the walk, like the mopup, and recorded for the printout.
+enum class KpkStatus {
+    NOT_KPK,  // more on the board than the kings and one pawn
+    WIN,      // the side with the pawn wins: KPK_WIN_BONUS
+    DRAW      // drawn: the endgame scale SCALE_KPK_DRAWN
+};
+
 struct EvalBreakdown {
     // The phase blend weight of the position (0..256, as in EvalTrace).
     int phase_mg;
@@ -1058,9 +1625,28 @@ struct EvalBreakdown {
     // [group][WHITE] and [group][BLACK], indexed like WEIGHT_GROUPS. Each
     // side's values are from that side's own point of view (positive = good
     // for that side); White's contribution to the score is
-    // mg[g][WHITE] - mg[g][BLACK] (and likewise for eg), blended once.
+    // mg[g][WHITE] - mg[g][BLACK] (and likewise for eg), blended once. The
+    // KING_DANGER row holds each side's penalty, negated: what the
+    // transform made of the sums below. The COMPLEXITY row holds the
+    // complexity's adjustment, below, on the endgame pole: in White's column
+    // when it is positive, negated in Black's when it is negative -- with
+    // the side it helps, so that White's minus Black's is the adjustment.
     int mg[NUM_WEIGHT_GROUPS][2];
     int eg[NUM_WEIGHT_GROUPS][2];
+
+    // Each king's danger, [WHITE] and [BLACK]: whether the gate let the king
+    // into the KING_DANGER group, and its middlegame and endgame sums before
+    // the transform (0 when it did not).
+    bool danger_gated[2];
+    int  danger_mg[2];
+    int  danger_eg[2];
+
+    // The complexity of the position: the endgame value its transform
+    // adjusted (the endgame pole before the adjustment plus material,
+    // White's view), the sum of its terms, and the adjustment.
+    int complexity_value;
+    int complexity_sum;
+    int complexity_adjust;
 
     // PIECE_VALUE sum of each side's pieces, [WHITE] and [BLACK].
     Score material[2];
@@ -1068,6 +1654,11 @@ struct EvalBreakdown {
     // The mopup bonus from White's perspective (0 unless APPLIED), and why.
     Score       mopup;
     MopupStatus mopup_status;
+
+    // The KPK bonus from White's perspective (0 unless WIN), and the
+    // bitbase's verdict.
+    Score     kpk;
+    KpkStatus kpk_status;
 
     // Endgame scale factor in effect (SCALE_NORMAL when none applies).
     int endgame_scale;
@@ -1078,7 +1669,8 @@ struct EvalBreakdown {
 void breakdown_evaluate(const Board& board, EvalBreakdown& out);
 
 // The score a breakdown adds up to, from `side_to_move`'s perspective:
-// the summed group poles blended once, plus material and mopup, scaled, then
-// signed for the side to move -- the expression evaluate() applies, so the
-// "eval" command can check its own total against evaluate().
+// the summed group poles blended once, plus material, mopup and the KPK
+// bonus, scaled, then signed for the side to move -- the expression
+// evaluate() applies, so the "eval" command can check its own total against
+// evaluate().
 Score score_from_breakdown(const EvalBreakdown& breakdown, Color side_to_move);
